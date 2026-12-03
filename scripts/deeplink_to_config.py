@@ -57,10 +57,23 @@ TAG_ANTI_DPI           = 0x0A
 TAG_CLIENT_RANDOM_PREFIX = 0x0B
 TAG_NAME                   = 0x0C
 TAG_DNS_UPSTREAMS          = 0x0D
+TAG_SUBSCRIPTION_URL       = 0x0E
+TAG_CLIENT_RANDOM_AUTH_KEY = 0x0F
+TAG_TLS_PROFILE            = 0x10
 
-CURRENT_VERSION = 1
+CURRENT_VERSION = 2
 
 PROTOCOL_RMAP = {0x01: "http2", 0x02: "http3"}
+
+TLS_PROFILE_RMAP = {
+    0x00: "chrome",
+    0x01: "chrome_canary",
+    0x02: "safari",
+    0x03: "firefox",
+    0x04: "okhttp",
+    0x05: "openssl",
+    0x06: "boringssl",
+}
 
 DEFAULTS = {
     "has_ipv6": True,
@@ -193,11 +206,24 @@ def decode_config(data: bytes) -> dict:
             cfg["anti_dpi"] = value[0] != 0
         elif tag == TAG_CLIENT_RANDOM_PREFIX:
             cfg["client_random_prefix"] = value.decode()
+        elif tag == TAG_CLIENT_RANDOM_AUTH_KEY:
+            cfg["client_random_auth_key"] = value.decode()
+        elif tag == TAG_TLS_PROFILE:
+            if len(value) != 1 or value[0] not in TLS_PROFILE_RMAP:
+                raise ValueError(f"unknown tls_profile byte: {value!r}")
+            cfg["tls_profile"] = TLS_PROFILE_RMAP[value[0]]
         elif tag == TAG_NAME:
             cfg["name"] = value.decode()
         elif tag == TAG_DNS_UPSTREAMS:
             cfg["dns_upstreams"] = _decode_string_array(value)
+        elif tag == TAG_SUBSCRIPTION_URL:
+            cfg["subscription_url"] = value.decode()
         # Unknown tags are silently ignored per spec.
+
+    if "subscription_url" in cfg and not cfg["subscription_url"].startswith("https://"):
+        raise ValueError(
+            f"subscription_url must be an https:// URL: {cfg['subscription_url']}"
+        )
 
     if addresses:
         cfg["addresses"] = addresses
@@ -238,15 +264,21 @@ _FIELD_ORDER: list[tuple[str, str]] = [
     ("username",          "Username for authorization"),
     ("password",          "Password for authorization"),
     ("client_random_prefix", "TLS client random hex prefix for connection filtering"),
+    ("client_random_auth_key", "TLS client random auth key (hex) for connection filtering.\n"
+                               "# Alternative to client_random_prefix."),
     ("skip_verification", "Skip the endpoint certificate verification?\n"
                           "# That is, any certificate is accepted with this one set to true."),
     ("certificate",       "Endpoint certificate in PEM format.\n"
                           "# If not specified, the endpoint certificate is verified "
                           "using the system storage."),
     ("upstream_protocol", "Protocol to be used to communicate with the endpoint [http2, http3]"),
+    ("tls_profile",       "TLS ClientHello fingerprint profile "
+                          "[chrome, chrome_canary, safari, firefox, okhttp, openssl, boringssl]. "
+                          "chrome is used when unset."),
     ("anti_dpi",          "Is anti-DPI measures should be enabled"),
     ("name",              "Human-readable server display name"),
     ("dns_upstreams",     "DNS upstreams to use when connected to this endpoint"),
+    ("subscription_url",  "Subscription URL (HTTPS, credentials embedded)"),
 ]
 
 
@@ -294,10 +326,11 @@ def main() -> None:
     uri = sys.argv[1]
     cfg = deeplink_to_config(uri)
 
-    # Validate required fields.
-    for field in ("hostname", "addresses", "username", "password"):
-        if field not in cfg:
-            sys.exit(f"error: missing required field: {field}")
+    # Validate required fields (optional when subscription_url is present).
+    if "subscription_url" not in cfg:
+        for field in ("hostname", "addresses", "username", "password"):
+            if field not in cfg:
+                sys.exit(f"error: missing required field: {field}")
 
     print(config_to_toml(cfg), end="")
 

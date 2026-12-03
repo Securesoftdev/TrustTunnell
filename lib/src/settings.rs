@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
 use std::io;
-use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::subscription::SubscriptionSettings;
 use crate::{authentication, rules, utils};
 use authentication::registry_based::Client;
 #[cfg(feature = "rt_doc")]
@@ -26,6 +26,8 @@ pub enum ValidationError {
     SpeedTlsHostInfo(String),
     /// Invalid [`Settings.reverse_proxy`]
     ReverseProxy(String),
+    /// Invalid [`Settings.subscription`]
+    Subscription(String),
     /// Invalid [`Settings.listen_protocols`]
     ListenProtocols(String),
     /// Invalid request path configuration
@@ -48,6 +50,7 @@ impl Debug for ValidationError {
             Self::PingTlsHostInfo(x) => write!(f, "Invalid ping TLS hosts: {}", x),
             Self::SpeedTlsHostInfo(x) => write!(f, "Invalid speedtest TLS hosts: {}", x),
             Self::ReverseProxy(x) => write!(f, "Invalid reverse proxy settings: {}", x),
+            Self::Subscription(x) => write!(f, "Invalid subscription settings: {}", x),
             Self::ListenProtocols(x) => write!(f, "Invalid listen protocols settings: {}", x),
             Self::InvalidPath(x) => write!(f, "Invalid request path: {}", x),
             Self::RulesFile(x) => write!(f, "Invalid rules file: {}", x),
@@ -58,7 +61,7 @@ impl Debug for ValidationError {
             ),
             Self::InvalidAuthFailureStatusCode(code) => write!(
                 f,
-                "Invalid auth_failure_status_code: {}. Supported values: 407, 405",
+                "Invalid auth_failure_status_code: {}. Supported values: 407, 405, 404, 403",
                 code
             ),
             Self::InvalidSignedAuth(x) => write!(f, "Invalid lk_signed_auth settings: {}", x),
@@ -182,6 +185,12 @@ pub struct Settings {
     /// appended. For now, its value can be either `HTTP1`, or `HTTP3`.
     /// TLS hosts for the reverse proxy channel are configured through [`TlsHostsSettings`].
     pub(crate) reverse_proxy: Option<ReverseProxySettings>,
+    /// The subscription endpoint settings.
+    /// When enabled, the endpoint serves a per-user JSON configuration over an
+    /// existing main TLS host. Hot-reloaded on `SIGHUP` (see
+    /// [`crate::core::Core::reload_subscription_settings`]).
+    #[serde(default)]
+    pub(crate) subscription: Option<SubscriptionSettings>,
     /// The ICMP forwarding settings.
     /// Setting up this feature requires superuser rights on some systems.
     pub(crate) icmp: Option<IcmpSettings>,
@@ -208,10 +217,20 @@ pub struct Settings {
     #[serde(default = "Settings::default_speedtest_path")]
     pub(crate) speedtest_path: Option<String>,
 
-    /// HTTP status code returned on authentication failure.
-    /// Supported values: 407 (Proxy Authentication Required) or 405 (Method Not Allowed).
+    /// HTTP status code returned on authentication failure for CONNECT requests.
+    /// Supported values: 407 (Proxy Authentication Required), 405 (Method Not Allowed),
+    /// 404 (Not Found), 403 (Forbidden).
+    /// Warning: using a value other than 407 breaks proxy authentication in Chrome,
+    /// as Chrome relies on 407 to trigger its proxy authentication logic.
     #[serde(default = "Settings::default_auth_failure_status_code")]
     pub(crate) auth_failure_status_code: u16,
+
+    /// HTTP status code returned on authentication failure for non-CONNECT requests.
+    /// Supported values: 407 (Proxy Authentication Required), 405 (Method Not Allowed),
+    /// 404 (Not Found), 403 (Forbidden).
+    /// If absent, falls back to `auth_failure_status_code`.
+    #[serde(default)]
+    pub(crate) non_connect_auth_failure_status_code: Option<u16>,
 
     /// Default maximum number of simultaneous HTTP/1 and HTTP/2 connections per client credentials.
     /// TrustTunnel clients open 8 HTTP/2 connections by default, so set this to
@@ -315,7 +334,7 @@ impl LkSignedAuthSettings {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 #[cfg_attr(feature = "rt_doc", derive(RuntimeDoc))]
 pub struct TlsHostInfo {
     /// Used as a key for selecting a certificate chain in TLS handshake.
@@ -340,7 +359,7 @@ pub struct TlsHostInfo {
     pub allowed_sni: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[cfg_attr(test, derive(Default))]
 #[cfg_attr(feature = "rt_doc", derive(RuntimeDoc))]
 pub struct TlsHostsSettings {
@@ -663,10 +682,16 @@ impl Settings {
             return Err(ValidationError::NoCredentialsOnPublicAddress);
         }
 
-        if self.auth_failure_status_code != 407 && self.auth_failure_status_code != 405 {
+        if !Self::is_valid_auth_failure_status_code(self.auth_failure_status_code) {
             return Err(ValidationError::InvalidAuthFailureStatusCode(
                 self.auth_failure_status_code,
             ));
+        }
+
+        if let Some(code) = self.non_connect_auth_failure_status_code {
+            if !Self::is_valid_auth_failure_status_code(code) {
+                return Err(ValidationError::InvalidAuthFailureStatusCode(code));
+            }
         }
 
         Ok(())
@@ -724,6 +749,10 @@ impl Settings {
         407
     }
 
+    fn is_valid_auth_failure_status_code(code: u16) -> bool {
+        matches!(code, 407 | 405 | 404 | 403)
+    }
+
     fn validate_request_path(name: &str, path: &Option<String>) -> Result<(), ValidationError> {
         if let Some(path) = path {
             if path.is_empty() || !path.starts_with('/') {
@@ -770,6 +799,7 @@ impl Default for Settings {
                 quic: Some(QuicSettings::builder().build()),
             },
             reverse_proxy: None,
+            subscription: None,
             icmp: None,
             metrics: Default::default(),
             rules_engine: Some(rules::RulesEngine::default_allow()),
@@ -780,6 +810,7 @@ impl Default for Settings {
             default_max_http2_conns_per_client: None,
             default_max_http3_conns_per_client: None,
             auth_failure_status_code: Settings::default_auth_failure_status_code(),
+            non_connect_auth_failure_status_code: None,
             built: false,
         }
     }
@@ -1036,6 +1067,7 @@ impl SettingsBuilder {
                 clients: Default::default(),
                 lk_signed_auth: Default::default(),
                 reverse_proxy: None,
+                subscription: None,
                 icmp: None,
                 metrics: Default::default(),
                 rules_engine: Some(rules::RulesEngine::default_allow()),
@@ -1046,6 +1078,7 @@ impl SettingsBuilder {
                 default_max_http2_conns_per_client: None,
                 default_max_http3_conns_per_client: None,
                 auth_failure_status_code: Settings::default_auth_failure_status_code(),
+                non_connect_auth_failure_status_code: None,
                 built: true,
             },
         }
@@ -1063,7 +1096,7 @@ impl SettingsBuilder {
         self.settings.listen_address = addr
             .to_socket_addrs()?
             .next()
-            .ok_or_else(|| io::Error::new(ErrorKind::Other, "Address is parsed to empty list"))?;
+            .ok_or_else(|| io::Error::other("Address is parsed to empty list"))?;
         Ok(self)
     }
 
@@ -1079,6 +1112,12 @@ impl SettingsBuilder {
     /// TLS hosts for the reverse proxy channel are configured through [`TlsHostsSettings`].
     pub fn reverse_proxy(mut self, settings: ReverseProxySettings) -> Self {
         self.settings.reverse_proxy = Some(settings);
+        self
+    }
+
+    /// Set the subscription endpoint settings.
+    pub fn subscription(mut self, settings: SubscriptionSettings) -> Self {
+        self.settings.subscription = Some(settings);
         self
     }
 
@@ -1185,9 +1224,15 @@ impl SettingsBuilder {
         self
     }
 
-    /// Set the HTTP status code for authentication failures (407 or 405)
+    /// Set the HTTP status code for authentication failures on CONNECT requests (407, 405, 404, or 403)
     pub fn auth_failure_status_code(mut self, x: u16) -> Self {
         self.settings.auth_failure_status_code = x;
+        self
+    }
+
+    /// Set the HTTP status code for authentication failures on non-CONNECT requests (407, 405, 404, or 403)
+    pub fn non_connect_auth_failure_status_code(mut self, x: Option<u16>) -> Self {
+        self.settings.non_connect_auth_failure_status_code = x;
         self
     }
 
@@ -1290,7 +1335,7 @@ impl Socks5ForwarderSettingsBuilder {
         self.settings.address = v
             .to_socket_addrs()?
             .next()
-            .ok_or_else(|| io::Error::new(ErrorKind::Other, "Address is parsed to empty list"))?;
+            .ok_or_else(|| io::Error::other("Address is parsed to empty list"))?;
         Ok(self)
     }
 
@@ -1496,7 +1541,7 @@ impl ReverseProxySettingsBuilder {
         self.settings.server_address = v
             .to_socket_addrs()?
             .next()
-            .ok_or_else(|| io::Error::new(ErrorKind::Other, "Address is parsed to empty list"))?;
+            .ok_or_else(|| io::Error::other("Address is parsed to empty list"))?;
         Ok(self)
     }
 
@@ -1564,7 +1609,7 @@ impl MetricsSettingsBuilder {
         self.settings.address = addr
             .to_socket_addrs()?
             .next()
-            .ok_or_else(|| io::Error::new(ErrorKind::Other, "Address is parsed to empty list"))?;
+            .ok_or_else(|| io::Error::other("Address is parsed to empty list"))?;
         Ok(self)
     }
 
@@ -1595,7 +1640,7 @@ impl Default for ForwardProtocolSettings {
 fn validate_file_path(path: &str) -> io::Result<()> {
     match std::fs::metadata(Path::new(path))? {
         m if m.is_file() => Ok(()),
-        _ => Err(io::Error::new(ErrorKind::Other, "Not a file")),
+        _ => Err(io::Error::other("Not a file")),
     }
 }
 
@@ -1780,6 +1825,11 @@ where
                         .and_then(Item::as_str)
                         .map(|s| s.to_string());
 
+                    let client_random_auth_key = rule_table
+                        .get("client_random_auth_key")
+                        .and_then(Item::as_str)
+                        .map(|s| s.to_string());
+
                     let action = rule_table
                         .get("action")
                         .and_then(Item::as_str)
@@ -1792,6 +1842,7 @@ where
                     Some(rules::Rule {
                         cidr,
                         client_random_prefix,
+                        client_random_auth_key,
                         action,
                     })
                 })
@@ -1882,9 +1933,53 @@ mod tests {
     }
 
     #[test]
+    fn auth_failure_status_code_404_valid() {
+        let mut settings = Settings::default();
+        settings.auth_failure_status_code = 404;
+        settings.listen_address = (Ipv4Addr::LOCALHOST, 8443).into();
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn auth_failure_status_code_403_valid() {
+        let mut settings = Settings::default();
+        settings.auth_failure_status_code = 403;
+        settings.listen_address = (Ipv4Addr::LOCALHOST, 8443).into();
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
     fn auth_failure_status_code_200_invalid() {
         let mut settings = Settings::default();
         settings.auth_failure_status_code = 200;
+        settings.listen_address = (Ipv4Addr::LOCALHOST, 8443).into();
+        let err = settings.validate().unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::InvalidAuthFailureStatusCode(200)
+        ));
+    }
+
+    #[test]
+    fn non_connect_auth_failure_status_code_none_valid() {
+        let mut settings = Settings::default();
+        settings.non_connect_auth_failure_status_code = None;
+        settings.listen_address = (Ipv4Addr::LOCALHOST, 8443).into();
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn non_connect_auth_failure_status_code_404_valid() {
+        let mut settings = Settings::default();
+        settings.non_connect_auth_failure_status_code = Some(404);
+        settings.listen_address = (Ipv4Addr::LOCALHOST, 8443).into();
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn non_connect_auth_failure_status_code_200_invalid() {
+        let mut settings = Settings::default();
+        settings.non_connect_auth_failure_status_code = Some(200);
         settings.listen_address = (Ipv4Addr::LOCALHOST, 8443).into();
         let err = settings.validate().unwrap_err();
         assert!(matches!(

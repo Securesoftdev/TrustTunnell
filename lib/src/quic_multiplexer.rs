@@ -77,6 +77,8 @@ enum MultiplexerMessage {
 /// Messages sent by [`QuicSocket`]s to [`QuicMultiplexer`]
 enum SocketMessage {
     Close(quiche::ConnectionId<'static>),
+    /// Tell the multiplexer to re-read [`quiche::Connection::timeout`] for this connection.
+    RefreshDeadline(quiche::ConnectionId<'static>),
 }
 
 struct HandshakingConnection {
@@ -178,9 +180,12 @@ impl QuicMultiplexer {
                     },
                     r = wait_udp_send => match r {
                         Some(m) => Some(Event::UdpSend(m)),
-                        None => return Err(io::Error::new(ErrorKind::Other, "Message receiving channel closed unexpectedly")),
+                        None => return Err(io::Error::other("Message receiving channel closed unexpectedly")),
                     },
-                    _ = &mut wait_timeout, if self.closest_deadline.is_some_and(|x| x > Instant::now()) => None,
+                    // Arm this even for an expired deadline: tokio timers fire slightly
+                    // after the deadline, so a `> now` guard disables the branch exactly
+                    // when the timer fires and timeouts would only run on incoming packets.
+                    _ = &mut wait_timeout, if self.closest_deadline.is_some() => None,
                 }
             };
 
@@ -204,7 +209,6 @@ impl QuicMultiplexer {
     fn read_udp_socket(&mut self) -> io::Result<Option<QuicSocket>> {
         struct Entry {
             conn: Arc<std::sync::Mutex<QuicConnection>>,
-            peer: SocketAddr,
             socket_tx: Option<mpsc::Sender<MultiplexerMessage>>,
             messages: BTreeSet<MultiplexerMessage>,
         }
@@ -234,7 +238,6 @@ impl QuicMultiplexer {
                         Some(Either::Left(s)) => {
                             pending.entry(header.dcid).or_insert_with(|| Entry {
                                 conn: s.quic_conn.clone(),
-                                peer,
                                 socket_tx: Default::default(),
                                 messages: Default::default(),
                             });
@@ -244,7 +247,6 @@ impl QuicMultiplexer {
                         Some(Either::Right(x)) => {
                             let entry = pending.entry(header.dcid).or_insert_with(|| Entry {
                                 conn: x.quic,
-                                peer,
                                 socket_tx: None,
                                 messages: Default::default(),
                             });
@@ -266,13 +268,13 @@ impl QuicMultiplexer {
                 .socket_tx
                 .iter()
                 .cycle()
-                .zip(entry.messages.into_iter())
+                .zip(entry.messages)
                 .try_for_each(|(sender, msg)| match sender.try_send(msg) {
                     // `Full` is not considered as an error in this case, as the connection does not need
                     // multiple `poll` messages in the queue
                     Ok(_) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
                     Err(mpsc::error::TrySendError::Closed(_)) => {
-                        Err(io::Error::new(ErrorKind::Other, "Channel closed"))
+                        Err(io::Error::other("Channel closed"))
                     }
                 });
 
@@ -286,8 +288,7 @@ impl QuicMultiplexer {
                 self.update_connection_deadline(conn_id, timeout);
             }
 
-            if let Err(e) = flush_pending_data(&mut quic_conn, &self.socket, &entry.peer, &self.id)
-            {
+            if let Err(e) = flush_pending_data(&mut quic_conn, &self.socket, &self.id) {
                 log_id!(debug, self.id, "Failed to flush QUIC connection: {}", e);
             }
         }
@@ -396,34 +397,27 @@ impl QuicMultiplexer {
         header: &quiche::Header<'_>,
     ) -> io::Result<UnknownPacketStatus> {
         if !matches!(header.ty, quiche::Type::Initial) {
-            return Err(io::Error::new(
-                ErrorKind::Other,
-                format!("Unexpected packet type: {:?}", header),
-            ));
+            return Err(io::Error::other(format!(
+                "Unexpected packet type: {:?}",
+                header
+            )));
         }
 
         if !quiche::version_is_supported(header.version) {
             log_id!(trace, self.id, "Doing version negotiation: {:?}", header);
             let mut out = [0; net_utils::MAX_UDP_PAYLOAD_SIZE];
-            let n =
-                quiche::negotiate_version(&header.scid, &header.dcid, &mut out).map_err(|e| {
-                    io::Error::new(
-                        ErrorKind::Other,
-                        format!("Version negotiation failed: {}", e),
-                    )
-                })?;
+            let n = quiche::negotiate_version(&header.scid, &header.dcid, &mut out)
+                .map_err(|e| io::Error::other(format!("Version negotiation failed: {}", e)))?;
             return self
                 .socket
                 .try_send_to(&out[..n], *peer)
                 .map(|_| UnknownPacketStatus::Skip);
         }
 
-        let quic_token = header.token.as_ref().ok_or_else(|| {
-            io::Error::new(
-                ErrorKind::Other,
-                "Invalid packet: initial packet must contain token",
-            )
-        })?;
+        let quic_token = header
+            .token
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Invalid packet: initial packet must contain token"))?;
 
         lazy_static! {
             static ref CONN_ID_SEED: ring::hmac::Key = {
@@ -448,7 +442,7 @@ impl QuicMultiplexer {
                 header.version,
                 &mut out,
             )
-            .map_err(|e| io::Error::new(ErrorKind::Other, format!("Retry failed: {}", e)))?;
+            .map_err(|e| io::Error::other(format!("Retry failed: {}", e)))?;
             return self
                 .socket
                 .try_send_to(&out[..n], *peer)
@@ -456,8 +450,7 @@ impl QuicMultiplexer {
         }
 
         if scid.len() != header.dcid.len() {
-            return Err(io::Error::new(
-                ErrorKind::Other,
+            return Err(io::Error::other(
                 "Invalid packet: unexpected destination connection ID",
             ));
         }
@@ -476,12 +469,7 @@ impl QuicMultiplexer {
         let mut quic_config =
             make_quic_config_with_domain_contexts(&self.core_settings, self.tls_demux.clone())?;
         let mut quic_conn = quiche::accept(scid, odcid, local_address, *peer, &mut quic_config)
-            .map_err(|e| {
-                io::Error::new(
-                    ErrorKind::Other,
-                    format!("Failed to accept QUIC connection: {}", e),
-                )
-            })?;
+            .map_err(|e| io::Error::other(format!("Failed to accept QUIC connection: {}", e)))?;
 
         quic_recv(
             &mut quic_conn,
@@ -534,10 +522,7 @@ impl QuicMultiplexer {
                 Err(e) => {
                     drop(quic);
                     return Err((
-                        io::Error::new(
-                            ErrorKind::Other,
-                            format!("Failed to open HTTP3 session: {}", e),
-                        ),
+                        io::Error::other(format!("Failed to open HTTP3 session: {}", e)),
                         quic_conn,
                     ));
                 }
@@ -593,12 +578,7 @@ impl QuicMultiplexer {
         (io::Error, Option<Arc<std::sync::Mutex<QuicConnection>>>),
     > {
         let odcid = validate_token(&self.token_prefix, peer, header.token.as_ref().unwrap())
-            .ok_or_else(|| {
-                (
-                    io::Error::new(ErrorKind::Other, "Invalid packet: unexpected token"),
-                    None,
-                )
-            })?;
+            .ok_or_else(|| (io::Error::other("Invalid packet: unexpected token"), None))?;
 
         log_id!(
             debug,
@@ -668,9 +648,7 @@ impl QuicMultiplexer {
     ) {
         let deadline = Instant::now() + duration;
         self.deadlines.insert(conn_id, deadline);
-        if self.closest_deadline.is_none_or(|x| x > deadline) {
-            self.closest_deadline = Some(deadline);
-        }
+        self.closest_deadline = self.deadlines.values().min().copied();
     }
 
     fn process_timeouts(&mut self) {
@@ -686,23 +664,58 @@ impl QuicMultiplexer {
         for conn_id in timedout {
             self.deadlines.remove(&conn_id);
 
-            match self.connections.get_mut(&conn_id) {
-                None => log_id!(
-                    debug,
-                    self.id,
-                    "Expired connection not found: {:?}",
-                    conn_id
-                ),
-                Some(Connection::Handshake(conn)) => conn.quic_conn.lock().unwrap().on_timeout(),
-                Some(Connection::Established(conn)) => conn.quic_conn.lock().unwrap().on_timeout(),
+            let quic_conn_arc = match self.connections.get(&conn_id) {
+                None => {
+                    log_id!(
+                        debug,
+                        self.id,
+                        "Expired connection not found: {:?}",
+                        conn_id
+                    );
+                    continue;
+                }
+                Some(Connection::Handshake(conn)) => conn.quic_conn.clone(),
+                Some(Connection::Established(conn)) => conn.quic_conn.clone(),
+            };
+
+            let new_timeout = {
+                let mut quic_conn = quic_conn_arc.lock().unwrap();
+                quic_conn.on_timeout();
+                if let Err(e) = flush_pending_data(&mut quic_conn, &self.socket, &self.id) {
+                    log_id!(debug, self.id, "Failed to flush after on_timeout: {}", e);
+                }
+                quic_conn.timeout()
+            };
+
+            if let Some(timeout) = new_timeout {
+                self.update_connection_deadline(conn_id, timeout);
             }
         }
+
+        self.closest_deadline = self.deadlines.values().min().copied();
     }
 
     fn on_socket_message(&mut self, message: SocketMessage) -> io::Result<()> {
         match message {
             SocketMessage::Close(conn_id) => {
                 self.connections.remove(&conn_id);
+                Ok(())
+            }
+            SocketMessage::RefreshDeadline(conn_id) => {
+                let quic_conn = match self.connections.get(&conn_id) {
+                    Some(Connection::Handshake(c)) => c.quic_conn.clone(),
+                    Some(Connection::Established(c)) => c.quic_conn.clone(),
+                    None => return Ok(()),
+                };
+                let timeout = quic_conn.lock().unwrap().timeout();
+                match timeout {
+                    Some(d) => self.update_connection_deadline(conn_id, d),
+                    None => {
+                        if self.deadlines.remove(&conn_id).is_some() {
+                            self.closest_deadline = self.deadlines.values().min().copied();
+                        }
+                    }
+                }
                 Ok(())
             }
         }
@@ -714,8 +727,7 @@ impl QuicMultiplexer {
                 Ok(m) => self.on_socket_message(m)?,
                 Err(mpsc::error::TryRecvError::Empty) => return Ok(()),
                 Err(mpsc::error::TryRecvError::Disconnected) => {
-                    return Err(io::Error::new(
-                        ErrorKind::Other,
+                    return Err(io::Error::other(
                         "Message receive channel closed unexpectedly",
                     ))
                 }
@@ -823,7 +835,7 @@ impl QuicSocket {
                         break Some(bytes.freeze());
                     }
                     Err(h3::Error::Done) => break None,
-                    Err(e) => return Err(io::Error::new(ErrorKind::Other, e.to_string())),
+                    Err(e) => return Err(io::Error::other(e.to_string())),
                 };
             }
         };
@@ -841,7 +853,7 @@ impl QuicSocket {
         ) {
             Ok(n) => data.advance(n),
             Err(h3::Error::Done | h3::Error::StreamBlocked) => (),
-            Err(e) => return Err(io::Error::new(ErrorKind::Other, e.to_string())),
+            Err(e) => return Err(io::Error::other(e.to_string())),
         }
 
         self.flush_pending_data().map(|_| data)
@@ -852,7 +864,7 @@ impl QuicSocket {
             .lock()
             .unwrap()
             .stream_capacity(stream_id)
-            .map_err(|e| io::Error::new(ErrorKind::Other, e.to_string()))
+            .map_err(|e| io::Error::other(e.to_string()))
     }
 
     pub fn stream_finished(&self, stream_id: u64) -> bool {
@@ -901,7 +913,7 @@ impl QuicSocket {
             .lock()
             .unwrap()
             .close(true, 0, b"bye")
-            .map_err(|e| io::Error::new(ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
         self.flush_pending_data()
     }
 
@@ -911,7 +923,7 @@ impl QuicSocket {
                 match self.process_pending_h3_events()? {
                     None => {
                         let writable_streams: Vec<_> = {
-                            let quic_conn = self.quic_conn.lock().unwrap();
+                            let mut quic_conn = self.quic_conn.lock().unwrap();
                             let mut waiting_streams = self.waiting_writable_streams.lock().unwrap();
                             // Avoid emitting Writable events for streams with negligible capacity.
                             let writable_streams: Vec<_> = waiting_streams
@@ -965,12 +977,18 @@ impl QuicSocket {
     }
 
     fn flush_pending_data(&self) -> io::Result<()> {
-        flush_pending_data(
-            &mut self.quic_conn.lock().unwrap(),
-            &self.udp_socket,
-            &self.peer,
-            &self.id,
-        )
+        let (result, conn_id) = {
+            let mut quic_conn = self.quic_conn.lock().unwrap();
+            let r = flush_pending_data(&mut quic_conn, &self.udp_socket, &self.id);
+            (r, quic_conn.source_id().into_owned())
+        };
+        // Notify the multiplexer that the loss-detection timer may have changed
+        let _ = self
+            .mux_tx
+            .lock()
+            .unwrap()
+            .try_send(SocketMessage::RefreshDeadline(conn_id));
+        result
     }
 
     fn poll_h3_connection(&self) -> h3::Result<(u64, h3::Event)> {
@@ -1014,7 +1032,7 @@ impl QuicSocket {
                 Err(io::Error::new(ErrorKind::UnexpectedEof, "Received GOAWAY"))
             }
             Err(h3::Error::Done) => Ok(None),
-            Err(e) => Err(io::Error::new(ErrorKind::Other, e.to_string())),
+            Err(e) => Err(io::Error::other(e.to_string())),
         }
     }
 
@@ -1048,7 +1066,7 @@ impl QuicSocket {
             })?)
             .body(())
             .map(|r| QuicSocketEvent::Request(stream_id, Box::new(r.into_parts().0)))
-            .map_err(|e| io::Error::new(ErrorKind::Other, format!("Invalid request: {}", e)))
+            .map_err(|e| io::Error::other(format!("Invalid request: {}", e)))
     }
 }
 
@@ -1071,10 +1089,10 @@ impl HandshakingConnection {
         )?;
 
         if quic_conn.is_closed() {
-            return Err(io::Error::new(
-                ErrorKind::Other,
-                format!("[{}] Connection closed", quic_conn.trace_id()),
-            ));
+            return Err(io::Error::other(format!(
+                "[{}] Connection closed",
+                quic_conn.trace_id()
+            )));
         }
 
         if quic_conn.is_draining() {
@@ -1092,15 +1110,14 @@ impl HandshakingConnection {
 fn flush_pending_data(
     quic_conn: &mut quiche::Connection,
     udp_socket: &UdpSocket,
-    peer: &SocketAddr,
     id: &log_utils::IdChain<u64>,
 ) -> io::Result<()> {
     let mut out = [0; net_utils::MAX_UDP_PAYLOAD_SIZE];
     loop {
         match quic_conn.send(&mut out) {
-            Ok((n, _)) => udp_socket_send_to(udp_socket, &out[..n], peer, id)?,
+            Ok((n, info)) => udp_socket_send_to(udp_socket, &out[..n], &info.to, id)?,
             Err(quiche::Error::Done) => break,
-            Err(e) => return Err(io::Error::new(ErrorKind::Other, e.to_string())),
+            Err(e) => return Err(io::Error::other(e.to_string())),
         }
     }
 
@@ -1148,10 +1165,7 @@ fn quic_recv(
             }
             Ok(())
         }
-        Err(e) => Err(io::Error::new(
-            ErrorKind::Other,
-            format!("QUIC receive failure: {}", e),
-        )),
+        Err(e) => Err(io::Error::other(format!("QUIC receive failure: {}", e))),
     }
 }
 
@@ -1208,12 +1222,7 @@ fn make_quic_config_with_domain_contexts(
     main_ctx.set_private_key_file(&bootstrap_meta.key_path, boring::ssl::SslFiletype::PEM)?;
 
     let mut cfg = quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, main_ctx)
-        .map_err(|e| {
-        io::Error::new(
-            ErrorKind::Other,
-            format!("Failed to create QUIC config: {}", e),
-        )
-    })?;
+        .map_err(|e| io::Error::other(format!("Failed to create QUIC config: {}", e)))?;
     cfg.set_application_protos(h3::APPLICATION_PROTOCOL)
         .unwrap();
     cfg.set_max_idle_timeout(core_settings.client_listener_timeout.as_millis() as u64);

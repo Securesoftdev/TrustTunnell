@@ -9,9 +9,9 @@ build = "build.rs"
 default = []
 legacy-lk-http = []
 
-[[bin]]
-name = "setup_wizard"
-path = "setup_wizard/main.rs"
+[lib]
+name = "trusttunnel_endpoint_tools"
+path = "setup_wizard/lib.rs"
 
 [[bin]]
 name = "classic_agent"
@@ -20,6 +20,8 @@ path = "classic_agent/main.rs"
 [dependencies]
 chrono = { version = "0.4.26", default-features = false, features = ["clock"] }
 clap = "4.5"
+crossterm = "0.27"
+ctrlc = "3.4"
 dialoguer = "0.10.4"
 hex = "0.4"
 ipnet = "2.9"

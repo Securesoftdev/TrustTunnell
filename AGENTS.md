@@ -12,7 +12,7 @@ traffic.
 
 ## Technical Context
 
-- **Language/Version**: Rust 1.85 (edition 2021), pinned via
+- **Language/Version**: Rust 1.95 (edition 2021), pinned via
   `rust-toolchain.toml`
 - **Primary Dependencies**: tokio, rustls, quiche (QUIC/HTTP3), h2, boring
   (BoringSSL), hyper, clap, sentry, prometheus, rcgen, instant-acme
@@ -33,10 +33,10 @@ vpn-libs-endpoint/
 │   │   └── authentication/    # Authentication module
 │   └── tests/                 # Integration tests (tunnel, auth, ping, speedtest, reverse proxy)
 │       └── common/            # Shared test helpers and fixtures
-├── endpoint/                  # Binary crate (`trusttunnel_endpoint`)
+├── endpoint/                  # Binary crate (`trusttunnel_endpoint`) with `--setup-wizard`
 │   └── src/main.rs            # CLI entrypoint for the VPN endpoint
-├── tools/                     # Binary crate (`setup_wizard`)
-│   └── setup_wizard/          # Interactive config generator with ACME support
+├── tools/                     # Library crate (`trusttunnel_endpoint_tools`)
+│   └── setup_wizard/          # Setup wizard library with ACME support
 ├── deeplink/                  # Library crate (`trusttunnel-deeplink`)
 │   └── src/                   # Deep-link URI encoding/decoding for client configs
 ├── macros/                    # Proc-macro crate (derive helpers)
@@ -47,7 +47,7 @@ vpn-libs-endpoint/
 │   ├── install.sh             # Release installation script
 │   └── trusttunnel.service.template  # systemd service template
 ├── bamboo-specs/              # Bamboo CI pipeline definitions
-├── .github/workflows/         # GitHub Actions (test, md-lint, security-audit)
+├── .github/workflows/         # GitHub Actions (test, md-lint, security-audit, bench)
 ├── Dockerfile                 # Multi-stage Docker build
 ├── docker-entrypoint.sh       # Container entrypoint script
 ├── Makefile                   # Development task runner
@@ -125,7 +125,7 @@ their members.
   (`make test`, linters), and config/CLI impacts.
 
 - Always check that changes in `lib/` or `deeplink/` are synchronized with
-  `setup_wizard` behavior and flags.
+  `trusttunnel_endpoint --setup-wizard` behavior and flags.
 - When touching `tools/classic_agent/`, keep telemetry, env, and logging docs in
   sync across `README.md`, `tools/classic_agent/README.md`, and `CHANGELOG.md`.
 
@@ -159,10 +159,12 @@ protocol/deep-link format, library API) when relevant.
       forwarding (TCP, UDP, ICMP), settings parsing, authentication, and
       metrics. All shared types live here.
     - **`endpoint`** (`trusttunnel_endpoint`): binary crate with the CLI
-      entrypoint for running the VPN endpoint. Thin wrapper around `lib`.
-    - **`tools`** (`setup_wizard`): binary crate providing an interactive
+      entrypoint for running the VPN endpoint. It wraps `lib` for service mode
+      and links `trusttunnel_endpoint_tools` to expose `--setup-wizard`.
+    - **`tools`** (`trusttunnel_endpoint_tools`): library crate providing an interactive
       configuration wizard with ACME/Let's Encrypt support for certificate
-      provisioning.
+      provisioning. The endpoint binary links it and exposes it as
+      `trusttunnel_endpoint --setup-wizard`.
     - **`deeplink`** (`trusttunnel-deeplink`): library crate for encoding and
       decoding `tt://` deep-link URIs used in client configuration
       distribution.

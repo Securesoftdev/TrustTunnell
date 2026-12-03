@@ -1,5 +1,5 @@
 use std::process::Command;
-use trusttunnel_deeplink::{decode, encode, DeepLinkConfig, Protocol};
+use trusttunnel_deeplink::{decode, encode, DeepLinkConfig, Protocol, TlsProfile};
 
 /// Get the workspace root directory
 fn workspace_root() -> std::path::PathBuf {
@@ -183,11 +183,11 @@ upstream_protocol = "http2"
     let rust_config = decode(&python_uri).expect("Failed to decode Python-encoded URI");
 
     // Verify fields
-    assert_eq!(rust_config.hostname, "test.example.org");
+    assert_eq!(rust_config.hostname.as_deref(), Some("test.example.org"));
     assert_eq!(rust_config.addresses.len(), 1);
     assert_eq!(rust_config.addresses[0], "203.0.113.1:9443");
-    assert_eq!(rust_config.username, "testuser");
-    assert_eq!(rust_config.password, "testpass");
+    assert_eq!(rust_config.username.as_deref(), Some("testuser"));
+    assert_eq!(rust_config.password.as_deref(), Some("testpass"));
     assert_eq!(rust_config.upstream_protocol, Protocol::Http2);
     assert!(rust_config.has_ipv6); // default
     assert!(!rust_config.anti_dpi); // default
@@ -226,6 +226,120 @@ client_random_prefix = "aabbccddee"
     assert!(
         python_config_str.contains("client_random_prefix = \"aabbccddee\""),
         "Python decoder did not preserve client_random_prefix"
+    );
+}
+
+#[test]
+fn test_client_random_auth_key_matches_python() {
+    let toml = r#"
+hostname = "crak.example.com"
+addresses = ["10.20.30.40:8443"]
+username = "testuser"
+password = "testpass"
+client_random_auth_key = "0011223344556677"
+"#;
+
+    let config = DeepLinkConfig::builder()
+        .hostname("crak.example.com".to_string())
+        .addresses(vec!["10.20.30.40:8443".to_string()])
+        .username("testuser".to_string())
+        .password("testpass".to_string())
+        .client_random_auth_key(Some("0011223344556677".to_string()))
+        .build()
+        .unwrap();
+
+    let rust_uri = encode(&config).unwrap();
+    let python_uri = python_encode(toml);
+
+    assert_eq!(
+        rust_uri, python_uri,
+        "Rust and Python encoders produced different URIs for client_random_auth_key"
+    );
+
+    let python_config_str = python_decode(&rust_uri);
+    assert!(
+        python_config_str.contains("client_random_auth_key = \"0011223344556677\""),
+        "Python decoder did not preserve client_random_auth_key"
+    );
+}
+
+#[test]
+fn test_tls_profile_table_matches_python() {
+    for (name, profile) in [
+        ("chrome", TlsProfile::Chrome),
+        ("chrome_canary", TlsProfile::ChromeCanary),
+        ("safari", TlsProfile::Safari),
+        ("firefox", TlsProfile::Firefox),
+        ("okhttp", TlsProfile::OkHttp),
+        ("openssl", TlsProfile::OpenSsl),
+        ("boringssl", TlsProfile::BoringSsl),
+    ] {
+        let toml = format!(
+            r#"
+hostname = "profile.example.com"
+addresses = ["10.20.30.40:8443"]
+username = "testuser"
+password = "testpass"
+tls_profile = "{name}"
+"#
+        );
+
+        let config = DeepLinkConfig::builder()
+            .hostname("profile.example.com".to_string())
+            .addresses(vec!["10.20.30.40:8443".to_string()])
+            .username("testuser".to_string())
+            .password("testpass".to_string())
+            .tls_profile(Some(profile))
+            .build()
+            .unwrap();
+
+        let rust_uri = encode(&config).unwrap();
+
+        assert_eq!(
+            rust_uri,
+            python_encode(&toml),
+            "Python encoder disagrees with Rust for tls_profile {name}"
+        );
+
+        let python_config_str = python_decode(&rust_uri);
+        assert!(
+            python_config_str.contains(&format!("tls_profile = \"{name}\"")),
+            "Python decoder did not return tls_profile {name}"
+        );
+    }
+}
+
+#[test]
+fn test_tls_profile_deprecated_alias_matches_python() {
+    let toml = r#"
+hostname = "profile.example.com"
+addresses = ["10.20.30.40:8443"]
+username = "testuser"
+password = "testpass"
+tls_profile = "default"
+"#;
+
+    let config = DeepLinkConfig::builder()
+        .hostname("profile.example.com".to_string())
+        .addresses(vec!["10.20.30.40:8443".to_string()])
+        .username("testuser".to_string())
+        .password("testpass".to_string())
+        .tls_profile(Some(TlsProfile::BoringSsl))
+        .build()
+        .unwrap();
+
+    let rust_uri = encode(&config).unwrap();
+    let python_uri = python_encode(toml);
+
+    assert_eq!(
+        rust_uri, python_uri,
+        "Python encoder did not map the default alias to boringssl"
+    );
+
+    let python_config_str = python_decode(&rust_uri);
+    assert!(
+        python_config_str.contains("tls_profile = \"boringssl\""),
+        "Python decoder did not canonicalize the default alias"
     );
 }
 
@@ -318,4 +432,71 @@ dns_upstreams = ["1.1.1.1", "8.8.8.8"]
         python_decoded.contains("dns_upstreams"),
         "Python decoder failed on dns_upstreams"
     );
+}
+
+#[test]
+fn test_subscription_url_matches_python() {
+    let toml = r#"
+hostname = "vpn.example.com"
+addresses = ["1.2.3.4:443"]
+username = "alice"
+password = "s3cret"
+subscription_url = "https://alice:s3cret@vpn.example.com/subscription"
+"#;
+
+    let config = DeepLinkConfig::builder()
+        .hostname("vpn.example.com".to_string())
+        .addresses(vec!["1.2.3.4:443".to_string()])
+        .username("alice".to_string())
+        .password("s3cret".to_string())
+        .subscription_url(Some(
+            "https://alice:s3cret@vpn.example.com/subscription".to_string(),
+        ))
+        .build()
+        .unwrap();
+
+    let rust_uri = encode(&config).unwrap();
+    let python_uri = python_encode(toml);
+
+    assert_eq!(
+        rust_uri, python_uri,
+        "Rust and Python encoders produced different URIs for subscription_url"
+    );
+
+    let python_decoded = python_decode(&rust_uri);
+    assert!(
+        python_decoded
+            .contains("subscription_url = \"https://alice:s3cret@vpn.example.com/subscription\""),
+        "Python decoder failed on subscription_url"
+    );
+}
+
+#[test]
+fn test_subscription_only_matches_python() {
+    let toml = r#"
+subscription_url = "https://alice:s3cret@vpn.example.com/subscription"
+"#;
+
+    let config = DeepLinkConfig::builder()
+        .subscription_url(Some(
+            "https://alice:s3cret@vpn.example.com/subscription".to_string(),
+        ))
+        .build()
+        .unwrap();
+
+    let rust_uri = encode(&config).unwrap();
+    let python_uri = python_encode(toml);
+
+    assert_eq!(
+        rust_uri, python_uri,
+        "Rust and Python encoders produced different URIs for subscription-only config"
+    );
+
+    // Rust can decode the Python-encoded subscription-only URI.
+    let decoded = decode(&python_uri).unwrap();
+    assert_eq!(
+        decoded.subscription_url.as_deref(),
+        Some("https://alice:s3cret@vpn.example.com/subscription")
+    );
+    assert_eq!(decoded.hostname, None);
 }

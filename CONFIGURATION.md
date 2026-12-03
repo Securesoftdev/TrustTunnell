@@ -18,6 +18,7 @@ This document describes all available configuration settings and configuration f
     - [Reverse Proxy Settings](#reverse-proxy-settings)
     - [ICMP Settings](#icmp-settings)
     - [Metrics Settings](#metrics-settings)
+    - [Subscription Settings](#subscription-settings)
 - [TLS Hosts Reference](#tls-hosts-reference)
 - [Rules Reference](#rules-reference)
 - [Runtime Configuration](#runtime-configuration)
@@ -34,7 +35,7 @@ configuration is split into:
 3. **Credentials file** - Client authentication credentials
 4. **Rules file** - Connection filtering rules
 
-The `setup_wizard` tool can generate these files interactively.
+The `trusttunnel_endpoint --setup-wizard` tool can generate these files interactively.
 
 ---
 
@@ -45,6 +46,7 @@ The endpoint binary accepts the following command line arguments:
 | Argument | Short | Description | Default |
 | -------- | ------- | ----------- | ------- |
 | `--version` | `-v` | Print version and exit | - |
+| `--setup-wizard` | - | Run the setup wizard and exit. Must be the first argument | - |
 | `--loglvl` | `-l` | Logging level (`info`, `debug`, `trace`) | `info` |
 | `--logfile` | - | File path for storing logs (stdout if not specified) | stdout |
 | `--sentry_dsn` | - | Sentry DSN for error reporting | - |
@@ -52,12 +54,16 @@ The endpoint binary accepts the following command line arguments:
 | `<settings>` | - | **Required.** Path to main settings file | - |
 | `<tls_hosts_settings>` | - | **Required.** Path to TLS hosts settings file | - |
 | `--client_config` | `-c` | Print endpoint config for specified client and exit | - |
-| `--address` | `-a` | Endpoint address to add to client config (requires `-c`). Accepts `ip`, `ip:port`, `domain`, or `domain:port`. | - |
+| `--address` | `-a` | Endpoint address to add to client config (requires `-c`). Accepts `ip`, `ip:port`, `domain`, or `domain:port`. Optional when `[subscription]` is enabled: the subscription `address` is used as the fallback. | - |
 | `--client-random-prefix` | `-r` | Use an explicit `client_random_prefix` in the exported client config (requires `-c`). | - |
 | `--generate-client-random-prefix` | - | Generate a new `client_random_prefix`, append a matching allow rule to `rules.toml`, and use it in the exported client config (requires `-c`). | - |
 | `--prefix-length` | - | Length in bytes for generated `client_random_prefix` values (requires `--generate-client-random-prefix`). | `4` |
 | `--prefix-percent` | - | Percentage of one bits in the generated mask (requires `--generate-client-random-prefix`). | `70` |
 | `--prefix-mask` | - | Explicit hex mask for generated `client_random_prefix` values (requires `--generate-client-random-prefix`). Conflicts with `--prefix-length` and `--prefix-percent`. | - |
+| `--client-random-auth-key` | - | Use an explicit hex auth key for the SNI-derived TLS client random in the exported client config (requires `-c`). Conflicts with `--client-random-prefix` and `--generate-client-random-prefix`. | - |
+
+The exported client configuration and deep-link do not set `tls_profile`.
+Clients use `chrome` unless the profile is set separately.
 
 ### Examples
 
@@ -94,6 +100,10 @@ The endpoint binary accepts the following command line arguments:
 # Generate a new client_random_prefix with a custom mask
 ./trusttunnel_endpoint vpn.toml hosts.toml -c username -a vpn.example.com \
     --generate-client-random-prefix --prefix-mask aaaa7777
+
+# Export client configuration with an auth key for SNI-derived client random
+./trusttunnel_endpoint vpn.toml hosts.toml -c username -a vpn.example.com \
+    --client-random-auth-key 00112233445566778899aabbccddeeff
 ```
 
 ---
@@ -283,9 +293,13 @@ action = "deny"
 | `ping_enable`                           | Boolean | `false`       | Enable ping handler on main hosts                                |
 | `ping_path`                             | String  | -             | Optional path prefix for ping on main hosts                      |
 | `speedtest_path`                        | String  | -             | Optional path prefix for speedtest on main hosts                 |
-| `auth_failure_status_code`              | Integer | `407`         | HTTP status code returned on authentication failure (405 or 407) |
+| `auth_failure_status_code`              | Integer | `407`         | HTTP status code on auth failure for CONNECT requests            |
+| `non_connect_auth_failure_status_code`  | Integer | -             | HTTP status code on auth failure for non-CONNECT requests        |
 
 Ping and speedtest are matched only via their configured paths. Default paths are: `/ping` and `/speedtest`.
+`auth_failure_status_code` and `non_connect_auth_failure_status_code` accept `407`, `405`, `404`, or `403`.
+If `non_connect_auth_failure_status_code` is not set, it falls back to `auth_failure_status_code`.
+Warning: using a value other than `407` for `auth_failure_status_code` breaks proxy authentication in Chrome.
 
 ### Listen Protocol Settings
 
@@ -406,6 +420,47 @@ per_client_metrics = false
 | `request_timeout_secs` | Integer | `3` | Request timeout in seconds |
 | `per_client_metrics` | Boolean | `false` | Expose per-user metric series and the `/clients` endpoint labelled with the authenticated username. Exposes usernames and client IPs on the metrics listener. |
 
+### Subscription Settings
+
+Optional. Enables an HTTPS subscription endpoint that serves a per-user JSON
+configuration over an existing main TLS host.
+
+```toml
+[subscription]
+enabled = true
+hostname = "vpn.example.com"
+path = "/subscription"
+address = "203.0.113.1:443"
+name = "Acme Corp VPN"
+dns_upstreams = ["tls://1.1.1.1", "tls://8.8.8.8"]
+custom_sni = "example.org"
+client_random_prefix = "a0b0/f0f0"
+```
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | Boolean | `false` | Master switch |
+| `hostname` | String | - | Must match a `main_hosts` hostname |
+| `path` | String | `"/subscription"` | HTTP path served (exact match) |
+| `address` | String | - | `host:port` / `ip:port` placed in the JSON |
+| `name` | String | - | (Optional) Configuration name hint |
+| `dns_upstreams` | Array | `[]` | (Optional) DNS upstreams |
+| `custom_sni` | String | - | (Optional) Custom TLS SNI |
+| `client_random_prefix` | String | - | (Optional) `hex[/hex]` |
+
+All fields are validated on every endpoint invocation (including the
+`--client_config` export) whenever the `[subscription]` section is present in
+`vpn.toml`, even when `enabled = false`.
+
+The `address` value is also reused by the `--client_config` export
+if the `--address` is not specified
+
+The endpoint requires HTTP Basic Auth (`Authorization` header) matching an
+entry in `credentials.toml`; the response body contains only that user's
+credentials. Non-GET requests return `405`; missing or invalid credentials
+return `401`; an authenticated request while subscription is disabled returns
+`403`; otherwise the response is `200` with the per-user JSON body.
+
 ---
 
 ## TLS Hosts Reference
@@ -439,6 +494,7 @@ Rules filter incoming connections based on client IP and/or TLS client random da
 [[rule]]
 cidr = "192.168.0.0/16"           # Optional: IP range in CIDR notation
 client_random_prefix = "aabbcc"   # Optional: Hex-encoded prefix or prefix/mask
+client_random_auth_key = "0011..." # Optional: Hex auth key for derived client random
 action = "allow"                  # Required: "allow" or "deny"
 ```
 
@@ -447,11 +503,12 @@ action = "allow"                  # Required: "allow" or "deny"
 1. Rules are evaluated in order
 2. First matching rule's action is applied
 3. If no rules match, connection is **allowed** by default
-4. If both `cidr` and `client_random_prefix` are specified, both must match
+4. If both `cidr` and a client random condition (`client_random_prefix` or `client_random_auth_key`) are specified, both must match
+5. `client_random_prefix` and `client_random_auth_key` are mutually exclusive; if both are set, only the auth key is enforced and the prefix is ignored
 
 ### Client Random Matching
 
-Two formats are supported:
+Three formats are supported:
 
 **Simple prefix matching:**
 
@@ -468,6 +525,28 @@ client_random_prefix = "a0b0/f0f0"
 ```
 
 Matches if `(client_random & 0xf0f0) == (0xa0b0 & 0xf0f0)`.
+
+**Key-derived client random (auth key):**
+
+```toml
+client_random_auth_key = "00112233445566778899aabbccddeeff"
+```
+
+Matches if the client proves possession of a shared key inside the handshake: the last 16 bytes of the 32-byte `client_random` must equal
+
+```text
+AES-128-ECB(SHA256(SNI)[0:16], HKDF-SHA256(secret = client_random_auth_key, salt = client_random[0:16]))
+```
+
+The first 16 bytes are random per connection, so the resulting `client_random` differs every handshake while the check stays deterministic, and the ClientHello remains indistinguishable from a normal one.
+
+Format and matching constraints:
+
+- The key must be a non-empty valid hex string. Keys of 16 bytes (32 hex chars) or more are recommended; shorter keys are rejected when the rule is created by the setup wizard.
+- The check depends on the SNI and the client random sent in the handshake: if the rules file contains at least one auth key rule, connections evaluated without a client random or with an empty SNI are denied outright.
+- The derivation uses the SNI as it appears in the ClientHello. If the client config sets `custom_sni`, that value is what gets validated.
+- The key is a credential: whoever knows it can authorize. It is embedded into exported client configs and deep-links, so handle it like a password.
+- Clients must support the `client_random_auth_key` config field to connect under an auth key rule.
 
 ### Examples
 
@@ -488,6 +567,11 @@ cidr = "10.0.0.0/8"
 client_random_prefix = "bad0/ff00"
 action = "deny"
 
+# Allow only clients that prove an auth key bound to the SNI
+[[rule]]
+client_random_auth_key = "00112233445566778899aabbccddeeff"
+action = "allow"
+
 # Catch-all deny (place last)
 [[rule]]
 action = "deny"
@@ -497,15 +581,19 @@ action = "deny"
 
 ## Runtime Configuration
 
-### Hot Reloading TLS Hosts
+### Hot Reloading TLS Hosts and Subscription Settings
 
-Send `SIGHUP` to the endpoint process to reload TLS hosts settings without restart:
+Send `SIGHUP` to the endpoint process to reload TLS hosts settings and the
+optional `[subscription]` section without restart:
 
 ```bash
 kill -HUP $(pidof trusttunnel_endpoint)
 ```
 
-This reloads the TLS hosts settings file specified at startup.
+This reloads the TLS hosts file and the `[subscription]` section of `vpn.toml`
+specified at startup. If the new `[subscription]` section fails to parse or
+validate, the previously loaded subscription configuration is kept and a
+warning is logged.
 
 ### Systemd Service
 

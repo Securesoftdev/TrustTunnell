@@ -73,6 +73,8 @@ impl FatalIoError {
 pub(crate) struct Context {
     pub settings: Arc<Settings>,
     pub authenticator: Option<Arc<dyn authentication::Authenticator>>,
+    pub(crate) subscription:
+        Arc<std::sync::RwLock<Option<crate::subscription::SubscriptionConfig>>>,
     tls_demux: Arc<RwLock<TlsDemux>>,
     pub icmp_forwarder: Option<Arc<IcmpForwarder>>,
     pub shutdown: Arc<Mutex<Shutdown>>,
@@ -135,6 +137,13 @@ impl Core {
             None
         };
 
+        let subscription = match settings.subscription.as_ref() {
+            Some(sub) => Some(
+                crate::subscription::resolve(sub, &settings, &tls_hosts_settings)
+                    .map_err(Error::SettingsValidation)?,
+            ),
+            None => None,
+        };
         let per_client_metrics = settings
             .metrics
             .as_ref()
@@ -145,6 +154,7 @@ impl Core {
             context: Arc::new(Context {
                 settings: settings.clone(),
                 authenticator,
+                subscription: Arc::new(std::sync::RwLock::new(subscription)),
                 tls_demux: Arc::new(RwLock::new(
                     TlsDemux::new(&settings, &tls_hosts_settings)
                         .map_err(|e| Error::TlsDemultiplexer(e.to_string()))?,
@@ -195,9 +205,9 @@ impl Core {
             let shutdown = self.context.shutdown.lock().unwrap();
             (
                 shutdown.notification_handler(),
-                shutdown.completion_guard().ok_or_else(|| {
-                    io::Error::new(ErrorKind::Other, "Shutdown is already submitted")
-                })?,
+                shutdown
+                    .completion_guard()
+                    .ok_or_else(|| io::Error::other("Shutdown is already submitted"))?,
             )
         };
 
@@ -205,14 +215,14 @@ impl Core {
 
         tokio::select! {
             x = shutdown_notification.wait() => {
-                x.map_err(|e| io::Error::new(ErrorKind::Other, format!("{}", e)))
+                x.map_err(|e| io::Error::other(format!("{}", e)))
             },
             x = fatal_error_rx.changed() => match x {
                 Ok(()) => match fatal_error_rx.borrow().clone() {
                     Some(e) => Err(e.into_io_error()),
-                    None => Err(io::Error::new(ErrorKind::Other, "Unknown fatal error reported")),
+                    None => Err(io::Error::other("Unknown fatal error reported")),
                 },
-                Err(_) => Err(io::Error::new(ErrorKind::Other, "Fatal error channel is unexpectedly closed")),
+                Err(_) => Err(io::Error::other("Fatal error channel is unexpectedly closed")),
             },
             x = futures::future::try_join4(
                 listen_tcp,
@@ -231,15 +241,36 @@ impl Core {
         let mut demux = self.context.tls_demux.write().unwrap();
 
         if !settings.is_built() {
-            settings.validate().map_err(|e| {
-                io::Error::new(
-                    ErrorKind::Other,
-                    format!("Settings validation failure: {:?}", e),
-                )
-            })?;
+            settings
+                .validate()
+                .map_err(|e| io::Error::other(format!("Settings validation failure: {:?}", e)))?;
         }
 
         *demux = TlsDemux::new(&self.context.settings, &settings)?;
+        Ok(())
+    }
+
+    /// Reload the subscription settings.
+    ///
+    /// `sub` is the freshly parsed `[subscription]` section (or `None` when the
+    /// section is absent). On a validation/resolve failure the previously applied
+    /// configuration is left unchanged and an error is returned.
+    pub fn reload_subscription_settings(
+        &self,
+        sub: Option<crate::subscription::SubscriptionSettings>,
+        hosts: &settings::TlsHostsSettings,
+    ) -> io::Result<()> {
+        let resolved = match sub {
+            Some(sub) => Some(
+                crate::subscription::resolve(&sub, &self.context.settings, hosts).map_err(|e| {
+                    io::Error::other(format!("Subscription resolve failure: {:?}", e))
+                })?,
+            ),
+            None => None,
+        };
+
+        let mut store = self.context.subscription.write().unwrap();
+        *store = resolved;
         Ok(())
     }
 
@@ -497,6 +528,7 @@ impl Core {
             &context,
             Some(client_ip),
             acceptor.client_random().as_deref(),
+            Some(sni.as_str()),
             &client_id,
         ) {
             return Err((client_id, deny_reason));
@@ -662,6 +694,10 @@ impl Core {
                 )
                 .await
             }
+            // TLS-level routing is SNI-based and subscription is
+            // never matched by hostname, only by request path via `HttpDemux`
+            // in `HttpDownstream`.
+            net_utils::Channel::Subscription => unreachable!(),
         }
 
         Ok(())
@@ -678,18 +714,19 @@ impl Core {
             .ok()
             .map(|addr| net_utils::unmap_ipv6(addr.ip()));
         let client_random = Some(socket.client_random());
+        let tls_connection_meta = socket.tls_connection_meta();
 
         if let Err(deny_reason) = Self::evaluate_connection_rules(
             &context,
             client_ip,
             client_random.as_deref(),
+            Some(tls_connection_meta.sni.as_str()),
             &client_id,
         ) {
             log_id!(debug, client_id, "{}", deny_reason);
             return; // Drop the connection
         }
 
-        let tls_connection_meta = socket.tls_connection_meta();
         log_id!(
             debug,
             client_id,
@@ -748,6 +785,10 @@ impl Core {
                 )
                 .await
             }
+            // TLS-level routing is SNI-based and subscription is
+            // never matched by hostname, only by request path via `HttpDemux`
+            // in `HttpDownstream`.
+            net_utils::Channel::Subscription => unreachable!(),
         }
     }
 
@@ -756,11 +797,12 @@ impl Core {
         context: &Arc<Context>,
         client_ip: Option<std::net::IpAddr>,
         client_random: Option<&[u8]>,
+        sni: Option<&str>,
         log_id: &log_utils::IdChain<u64>,
     ) -> Result<(), String> {
         if let Some(rules_engine) = &context.settings.rules_engine {
             if let Some(ip) = client_ip {
-                let rule_result = rules_engine.evaluate(&ip, client_random);
+                let rule_result = rules_engine.evaluate(&ip, client_random, sni);
                 match rule_result {
                     rules::RuleEvaluation::Deny => {
                         log_id!(
@@ -901,6 +943,7 @@ impl Default for Context {
         Self {
             settings: settings.clone(),
             authenticator: None,
+            subscription: Arc::new(std::sync::RwLock::new(None)),
             tls_demux: Arc::new(RwLock::new(
                 TlsDemux::new(&settings, &settings::TlsHostsSettings::default()).unwrap(),
             )),

@@ -1,5 +1,5 @@
 use proptest::prelude::*;
-use trusttunnel_deeplink::{decode, encode, DeepLinkConfig, Protocol};
+use trusttunnel_deeplink::{decode, encode, DeepLinkConfig, Protocol, TlsProfile};
 
 fn arbitrary_address_string() -> impl Strategy<Value = String> {
     prop_oneof![
@@ -14,16 +14,43 @@ fn arbitrary_protocol() -> impl Strategy<Value = Protocol> {
 }
 
 fn arbitrary_hex_string() -> impl Strategy<Value = Option<String>> {
-    prop::option::of("([0-9a-f]{2}){0,16}")
+    // {1,16} not {0,16}: empty string roundtrips as None (encode skips empty,
+    // decode returns None), so Some("") is not a valid roundtrip input.
+    prop::option::of("([0-9a-f]{2}){1,16}")
+}
+
+fn arbitrary_tls_profile() -> impl Strategy<Value = Option<TlsProfile>> {
+    prop::option::of(prop_oneof![
+        Just(TlsProfile::Chrome),
+        Just(TlsProfile::ChromeCanary),
+        Just(TlsProfile::Safari),
+        Just(TlsProfile::Firefox),
+        Just(TlsProfile::OkHttp),
+        Just(TlsProfile::OpenSsl),
+        Just(TlsProfile::BoringSsl),
+    ])
+}
+
+fn arbitrary_subscription_url() -> impl Strategy<Value = Option<String>> {
+    prop::option::of(
+        (
+            "[a-z0-9_]{3,10}",
+            "[a-zA-Z0-9]{4,12}",
+            "[a-z]{3,10}\\.[a-z]{2,5}",
+            "[a-z0-9._-]{1,15}",
+        )
+            .prop_map(|(user, pass, host, path)| format!("https://{user}:{pass}@{host}/{path}")),
+    )
 }
 
 fn arbitrary_config() -> impl Strategy<Value = DeepLinkConfig> {
     (
         (
-            "[a-z]{3,20}\\.[a-z]{3,10}\\.[a-z]{2,5}",
-            prop::collection::vec(arbitrary_address_string(), 1..5),
-            "[a-z0-9_]{3,20}",
-            "[a-zA-Z0-9!@#$%]{8,30}",
+            prop::option::of("[a-z]{3,20}\\.[a-z]{3,10}\\.[a-z]{2,5}"),
+            prop::collection::vec(arbitrary_address_string(), 0..5),
+            prop::option::of("[a-z0-9_]{3,20}"),
+            prop::option::of("[a-zA-Z0-9!@#$%]{8,30}"),
+            arbitrary_hex_string(),
             arbitrary_hex_string(),
             prop::option::of("[a-z]{3,15}\\.[a-z]{2,10}\\.[a-z]{2,5}"),
             any::<bool>(),
@@ -34,6 +61,8 @@ fn arbitrary_config() -> impl Strategy<Value = DeepLinkConfig> {
         ),
         prop::option::of("[a-z]{3,20}"),
         prop::collection::vec("[a-z0-9:/._-]{5,40}", 0..3),
+        arbitrary_subscription_url(),
+        arbitrary_tls_profile(),
     )
         .prop_map(
             |(
@@ -43,6 +72,7 @@ fn arbitrary_config() -> impl Strategy<Value = DeepLinkConfig> {
                     username,
                     password,
                     client_random_prefix,
+                    client_random_auth_key,
                     custom_sni,
                     has_ipv6,
                     skip_verification,
@@ -52,6 +82,8 @@ fn arbitrary_config() -> impl Strategy<Value = DeepLinkConfig> {
                 ),
                 name,
                 dns_upstreams,
+                subscription_url,
+                tls_profile,
             )| {
                 DeepLinkConfig {
                     hostname,
@@ -59,6 +91,8 @@ fn arbitrary_config() -> impl Strategy<Value = DeepLinkConfig> {
                     username,
                     password,
                     client_random_prefix,
+                    client_random_auth_key,
+                    tls_profile,
                     custom_sni,
                     has_ipv6,
                     skip_verification,
@@ -67,7 +101,18 @@ fn arbitrary_config() -> impl Strategy<Value = DeepLinkConfig> {
                     anti_dpi,
                     name,
                     dns_upstreams,
+                    subscription_url,
                 }
+            },
+        )
+        .prop_filter(
+            "static fields are required when subscription_url is absent",
+            |config| {
+                config.subscription_url.is_some()
+                    || (config.hostname.is_some()
+                        && !config.addresses.is_empty()
+                        && config.username.is_some()
+                        && config.password.is_some())
             },
         )
 }
@@ -82,6 +127,8 @@ proptest! {
         prop_assert_eq!(decoded.addresses, config.addresses);
         prop_assert_eq!(decoded.username, config.username);
         prop_assert_eq!(decoded.password, config.password);
+        prop_assert_eq!(decoded.client_random_auth_key, config.client_random_auth_key);
+        prop_assert_eq!(decoded.tls_profile, config.tls_profile);
         prop_assert_eq!(decoded.custom_sni, config.custom_sni);
         prop_assert_eq!(decoded.has_ipv6, config.has_ipv6);
         prop_assert_eq!(decoded.skip_verification, config.skip_verification);
@@ -90,6 +137,7 @@ proptest! {
         prop_assert_eq!(decoded.anti_dpi, config.anti_dpi);
         prop_assert_eq!(decoded.name, config.name);
         prop_assert_eq!(decoded.dns_upstreams, config.dns_upstreams);
+        prop_assert_eq!(decoded.subscription_url, config.subscription_url);
     }
 
     #[test]

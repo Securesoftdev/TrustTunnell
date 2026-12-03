@@ -49,6 +49,9 @@ pub(crate) enum Channel {
     Speedtest,
     /// The connection is used for proxying requests further (see [`crate::reverse_proxy`])
     ReverseProxy,
+    /// The connection is used to serve the subscription JSON
+    /// (see [`crate::http_subscription_handler`])
+    Subscription,
 }
 
 pub(crate) type HostnamePort = (String, u16);
@@ -87,6 +90,9 @@ pub(crate) fn make_udp_socket(is_v4: bool) -> io::Result<UdpSocket> {
     }
 }
 
+/// Maximum value of a QUIC variable-length integer.
+const MAX_QUIC_VARINT: u64 = 4_611_686_018_427_387_903;
+
 /// https://www.rfc-editor.org/rfc/rfc9000.html#section-16
 pub(crate) const fn varint_len(x: usize) -> usize {
     if x <= 63 {
@@ -95,7 +101,7 @@ pub(crate) const fn varint_len(x: usize) -> usize {
         2
     } else if x <= 1_073_741_823 {
         4
-    } else if x <= 4_611_686_018_427_387_903 {
+    } else if x as u64 <= MAX_QUIC_VARINT {
         8
     } else {
         unreachable!()
@@ -480,7 +486,7 @@ pub(crate) fn skip_ipv6_header(mut packet: Bytes) -> Option<(libc::c_int, Bytes)
 /// in accordance with https://datatracker.ietf.org/doc/html/rfc1071
 pub(crate) fn rfc1071_checksum(bytes: &[u8]) -> u16 {
     let mut sum = 0_u32;
-    let is_even = bytes.len() % 2 == 0;
+    let is_even = bytes.len().is_multiple_of(2);
     for i in (0..bytes.len()).step_by(2) {
         sum += (bytes[i] as u32) << 8;
         if is_even || i + 1 < bytes.len() - 1 {
@@ -581,17 +587,20 @@ pub(crate) const fn is_unicast_global_ipv6(ip: &Ipv6Addr) -> bool {
 #[must_use]
 #[inline]
 pub(crate) const fn is_global_ipv6(ip: &Ipv6Addr) -> bool {
-    match ip.segments()[0] & 0x000f {
-        1 // Interface-local scope (same node)
-        | 2 // Link-local scope (same link)
-        | 3 // Subnet-local scope
-        | 4 // Admin-local scope
-        | 5 // Site-local scope (same site)
-        | 8 // Organization-local scope
-        => false,
-        0x0e => true, // Global scope
-        _ => is_unicast_global_ipv6(ip),
+    if ip.is_multicast() {
+        return match ip.segments()[0] & 0x000f {
+            1 // Interface-local scope (same node)
+            | 2 // Link-local scope (same link)
+            | 3 // Subnet-local scope
+            | 4 // Admin-local scope
+            | 5 // Site-local scope (same site)
+            | 8 // Organization-local scope
+            => false,
+            0x0e => true, // Global scope
+            _ => false, // Unknown multicast scope: assume non-global
+        };
     }
+    is_unicast_global_ipv6(ip)
 }
 
 /// Converts an IPv4-mapped (`::ffff:a.b.c.d`) or IPv4-compatible (`::a.b.c.d`)
@@ -689,10 +698,21 @@ pub(crate) fn scrub_sni(mut sni: String) -> String {
 mod tests {
     use crate::net_utils::{
         is_global_ip, libc_to_socket_addr, scrub_request, scrub_sni, socket_addr_to_libc,
-        SCRUBBED_PLACEHOLDER,
+        varint_len, SCRUBBED_PLACEHOLDER,
     };
     use http::uri;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn varint_length_boundaries() {
+        assert_eq!(varint_len(0), 1);
+        assert_eq!(varint_len(63), 1);
+        assert_eq!(varint_len(64), 2);
+        assert_eq!(varint_len(16_383), 2);
+        assert_eq!(varint_len(16_384), 4);
+        assert_eq!(varint_len(1_073_741_823), 4);
+        assert_eq!(varint_len(1_073_741_824), 8);
+    }
 
     #[test]
     fn sockaddr_conversion_v4() {

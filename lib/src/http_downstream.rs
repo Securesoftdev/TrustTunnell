@@ -5,8 +5,8 @@ use crate::tls_demultiplexer::Protocol;
 use crate::{
     authentication, core, datagram_pipe, downstream, http_codec, http_datagram_codec,
     http_demultiplexer, http_forwarded_stream, http_icmp_codec, http_ping_handler,
-    http_speedtest_handler, http_udp_codec, log_id, log_utils, net_utils, pipe, reverse_proxy,
-    tunnel,
+    http_speedtest_handler, http_subscription_handler, http_udp_codec, log_id, log_utils,
+    net_utils, pipe, reverse_proxy, tunnel,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -68,7 +68,7 @@ struct PendingRequest {
 impl HttpDownstream {
     pub fn new(context: Arc<core::Context>, codec: Box<dyn HttpCodec>, tls_domain: String) -> Self {
         Self {
-            request_demux: HttpDemux::new(context.settings.clone()),
+            request_demux: HttpDemux::new(context.settings.clone(), context.subscription.clone()),
             context,
             codec,
             tls_domain,
@@ -114,9 +114,17 @@ impl Downstream for HttpDownstream {
             match channel {
                 net_utils::Channel::Tunnel => {
                     log_id!(trace, stream_id, "HTTP downstream: tunnel request");
-                    let auth_failure_status_code =
-                        StatusCode::from_u16(self.context.settings.auth_failure_status_code)
-                            .unwrap_or(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+                    let connect_code = self.context.settings.auth_failure_status_code;
+                    let effective_code = if request.method == http::Method::CONNECT {
+                        connect_code
+                    } else {
+                        self.context
+                            .settings
+                            .non_connect_auth_failure_status_code
+                            .unwrap_or(connect_code)
+                    };
+                    let auth_failure_status_code = StatusCode::from_u16(effective_code)
+                        .unwrap_or(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
                     return Ok(Some(Box::new(PendingRequest {
                         stream,
                         id: stream_id,
@@ -155,6 +163,21 @@ impl Downstream for HttpDownstream {
                         async move {
                             reverse_proxy::listen(
                                 context,
+                                Box::new(http_codec::stream_into_codec(stream, protocol)),
+                                sni,
+                                stream_id,
+                            )
+                            .await
+                        }
+                    });
+                }
+                net_utils::Channel::Subscription => {
+                    log_id!(trace, stream_id, "HTTP downstream: subscription request");
+                    tokio::spawn({
+                        let sni = self.tls_domain.clone();
+                        async move {
+                            http_subscription_handler::listen(
+                                context.clone(),
                                 Box::new(http_codec::stream_into_codec(stream, protocol)),
                                 sni,
                                 stream_id,
@@ -226,13 +249,10 @@ impl downstream::PendingTcpConnectRequest for TcpConnection {
             Err(_) => {
                 let port = if request.request().method == http::Method::CONNECT {
                     authority.port_u16().ok_or_else(|| {
-                        io::Error::new(
-                            ErrorKind::Other,
-                            format!(
-                                "Unexpected authority port: request={:?}",
-                                net_utils::scrub_request(request.request())
-                            ),
-                        )
+                        io::Error::other(format!(
+                            "Unexpected authority port: request={:?}",
+                            net_utils::scrub_request(request.request())
+                        ))
                     })?
                 } else {
                     authority
@@ -294,7 +314,7 @@ impl downstream::PendingRequest for PendingRequest {
 }
 
 impl downstream::PendingMultiplexedRequest for PendingRequest {
-    fn auth_info(&self) -> io::Result<Option<authentication::Source>> {
+    fn auth_info(&self) -> io::Result<Option<authentication::Source<'_>>> {
         self.stream.request().auth_info()
     }
 }
@@ -534,6 +554,22 @@ mod tests {
     #[test]
     fn warn_header_empty_for_405() {
         let status_code = StatusCode::METHOD_NOT_ALLOWED;
+        let error = tunnel::ConnectionError::Authentication("bad creds".into());
+        let headers = tunnel_error_to_warn_header(&error, "example.com", status_code);
+        assert!(headers.is_empty());
+    }
+
+    #[test]
+    fn warn_header_empty_for_404() {
+        let status_code = StatusCode::NOT_FOUND;
+        let error = tunnel::ConnectionError::Authentication("bad creds".into());
+        let headers = tunnel_error_to_warn_header(&error, "example.com", status_code);
+        assert!(headers.is_empty());
+    }
+
+    #[test]
+    fn warn_header_empty_for_403() {
+        let status_code = StatusCode::FORBIDDEN;
         let error = tunnel::ConnectionError::Authentication("bad creds".into());
         let headers = tunnel_error_to_warn_header(&error, "example.com", status_code);
         assert!(headers.is_empty());

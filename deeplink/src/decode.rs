@@ -1,5 +1,5 @@
 use crate::error::{DeepLinkError, Result};
-use crate::types::{DeepLinkConfig, Protocol, TlvTag, CURRENT_VERSION};
+use crate::types::{DeepLinkConfig, Protocol, TlsProfile, TlvTag, CURRENT_VERSION};
 use crate::varint::decode_varint;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
@@ -52,6 +52,16 @@ fn decode_protocol(data: &[u8]) -> Result<Protocol> {
     Protocol::from_u8(data[0])
 }
 
+/// Decode a TLS profile from a single byte.
+fn decode_tls_profile(data: &[u8]) -> Result<TlsProfile> {
+    if data.len() != 1 {
+        return Err(DeepLinkError::InvalidTlsProfile(
+            data.first().copied().unwrap_or(0xFF),
+        ));
+    }
+    TlsProfile::from_u8(data[0])
+}
+
 /// TLV parser with stateful offset tracking.
 struct TlvParser<'a> {
     data: &'a [u8],
@@ -77,7 +87,7 @@ impl<'a> TlvParser<'a> {
         };
         self.offset = new_offset;
 
-        let tag = TlvTag::from_u8(tag_u64 as u8);
+        let tag = u8::try_from(tag_u64).ok().and_then(TlvTag::from_u8);
 
         // Decode length
         let (length, new_offset) = match decode_varint(self.data, self.offset) {
@@ -91,7 +101,7 @@ impl<'a> TlvParser<'a> {
         // Check if we have enough data
         if self.offset + length > self.data.len() {
             return Some(Err(DeepLinkError::TruncatedTlv {
-                tag: tag_u64 as u8,
+                tag: tag_u64,
                 expected: length,
                 got: self.data.len() - self.offset,
             }));
@@ -120,8 +130,11 @@ pub fn decode_tlv_payload(payload: &[u8]) -> Result<DeepLinkConfig> {
     let mut upstream_protocol: Protocol = Protocol::Http2; // default
     let mut anti_dpi: bool = false; // default
     let mut client_random_prefix: Option<String> = None;
+    let mut client_random_auth_key: Option<String> = None;
+    let mut tls_profile: Option<TlsProfile> = None;
     let mut name: Option<String> = None;
     let mut dns_upstreams: Vec<String> = Vec::new();
+    let mut subscription_url: Option<String> = None;
 
     while let Some(field_result) = parser.next_field() {
         let (tag_opt, value) = field_result?;
@@ -188,22 +201,30 @@ pub fn decode_tlv_payload(payload: &[u8]) -> Result<DeepLinkConfig> {
                 })?;
                 client_random_prefix = Some(prefix);
             }
+            TlvTag::ClientRandomAuthKey => {
+                let auth_key = decode_string(&value)?;
+                hex::decode(&auth_key).map_err(|e| {
+                    DeepLinkError::InvalidAddress(format!(
+                        "client_random_auth_key must be valid hex: {}",
+                        e
+                    ))
+                })?;
+                client_random_auth_key = Some(auth_key);
+            }
+            TlvTag::TlsProfile => {
+                tls_profile = Some(decode_tls_profile(&value)?);
+            }
             TlvTag::Name => {
                 name = Some(decode_string(&value)?);
             }
             TlvTag::DnsUpstreams => {
                 dns_upstreams = decode_string_array(&value)?;
             }
+            TlvTag::SubscriptionUrl => {
+                subscription_url = Some(decode_string(&value)?);
+            }
         }
     }
-
-    // Validate required fields
-    let hostname = hostname.ok_or(DeepLinkError::MissingRequiredField("hostname"))?;
-    if addresses.is_empty() {
-        return Err(DeepLinkError::MissingRequiredField("addresses"));
-    }
-    let username = username.ok_or(DeepLinkError::MissingRequiredField("username"))?;
-    let password = password.ok_or(DeepLinkError::MissingRequiredField("password"))?;
 
     let config = DeepLinkConfig {
         hostname,
@@ -211,6 +232,8 @@ pub fn decode_tlv_payload(payload: &[u8]) -> Result<DeepLinkConfig> {
         username,
         password,
         client_random_prefix,
+        client_random_auth_key,
+        tls_profile,
         custom_sni,
         has_ipv6,
         skip_verification,
@@ -219,8 +242,11 @@ pub fn decode_tlv_payload(payload: &[u8]) -> Result<DeepLinkConfig> {
         anti_dpi,
         name,
         dns_upstreams,
+        subscription_url,
     };
 
+    // Presence-based validation: when subscription_url is set, static
+    // fields are optional; https:// scheme is enforced here as well.
     config.validate()?;
     Ok(config)
 }
@@ -278,6 +304,25 @@ mod tests {
     }
 
     #[test]
+    fn test_decode_tls_profile() {
+        for (value, profile) in [
+            (0x00, TlsProfile::Chrome),
+            (0x01, TlsProfile::ChromeCanary),
+            (0x02, TlsProfile::Safari),
+            (0x03, TlsProfile::Firefox),
+            (0x04, TlsProfile::OkHttp),
+            (0x05, TlsProfile::OpenSsl),
+            (0x06, TlsProfile::BoringSsl),
+        ] {
+            assert_eq!(decode_tls_profile(&[value]).unwrap(), profile);
+        }
+
+        assert!(decode_tls_profile(&[0x07]).is_err());
+        assert!(decode_tls_profile(&[]).is_err());
+        assert!(decode_tls_profile(&[0x00, 0x01]).is_err());
+    }
+
+    #[test]
     fn test_decode_address_ip() {
         let addr = decode_string(b"1.2.3.4:443").unwrap();
         assert_eq!(addr, "1.2.3.4:443");
@@ -304,13 +349,24 @@ mod tests {
 
     #[test]
     fn test_tlv_parser_unknown_tag() {
-        // Unknown tag 0x0F should be parsed but returned as None
-        let data = vec![0x0F, 0x03, 0x01, 0x02, 0x03];
+        // Unknown tag 0x11 should be parsed but returned as None
+        let data = vec![0x11, 0x03, 0x01, 0x02, 0x03];
         let mut parser = TlvParser::new(&data);
 
         let (tag, value) = parser.next_field().unwrap().unwrap();
         assert_eq!(tag, None); // Unknown tag
         assert_eq!(value, vec![0x01, 0x02, 0x03]);
+    }
+
+    #[test]
+    fn test_tlv_parser_does_not_truncate_multibyte_tag() {
+        // Tag 0x110 is a two-byte varint; its low byte is the TlsProfile tag.
+        let data = vec![0x41, 0x10, 0x01, 0x00];
+        let mut parser = TlvParser::new(&data);
+
+        let (tag, value) = parser.next_field().unwrap().unwrap();
+        assert_eq!(tag, None);
+        assert_eq!(value, vec![0x00]);
     }
 
     #[test]
@@ -349,14 +405,14 @@ mod tests {
         // Legacy format without ?
         let legacy_uri = format!("tt://{}", encoded);
         let decoded = decode(&legacy_uri).unwrap();
-        assert_eq!(decoded.hostname, "vpn.example.com");
-        assert_eq!(decoded.username, "alice");
+        assert_eq!(decoded.hostname.as_deref(), Some("vpn.example.com"));
+        assert_eq!(decoded.username.as_deref(), Some("alice"));
 
         // New format with ?
         let new_uri = format!("tt://?{}", encoded);
         let decoded2 = decode(&new_uri).unwrap();
-        assert_eq!(decoded2.hostname, "vpn.example.com");
-        assert_eq!(decoded2.username, "alice");
+        assert_eq!(decoded2.hostname.as_deref(), Some("vpn.example.com"));
+        assert_eq!(decoded2.username.as_deref(), Some("alice"));
     }
 
     #[test]
@@ -369,5 +425,226 @@ mod tests {
         let (tag, value) = parser.next_field().unwrap().unwrap();
         assert_eq!(tag, Some(TlvTag::ClientRandomPrefix));
         assert_eq!(value, b"5841/7a43");
+    }
+
+    fn tlv_bytes(tag: u8, value: &[u8]) -> Vec<u8> {
+        use crate::varint::encode_varint;
+        let mut out = encode_varint(tag as u64).unwrap();
+        out.extend(encode_varint(value.len() as u64).unwrap());
+        out.extend_from_slice(value);
+        out
+    }
+
+    #[test]
+    fn test_decode_subscription_only_v2() {
+        use crate::varint::encode_varint;
+
+        let url = "https://alice:s3cret@vpn.example.com/subscription";
+        let mut payload = tlv_bytes(0x00, &encode_varint(2).unwrap());
+        payload.extend(tlv_bytes(0x0E, url.as_bytes()));
+
+        let config = decode_tlv_payload(&payload).unwrap();
+        assert_eq!(config.subscription_url.as_deref(), Some(url));
+        assert_eq!(config.hostname, None);
+        assert!(config.addresses.is_empty());
+        assert_eq!(config.username, None);
+        assert_eq!(config.password, None);
+    }
+
+    #[test]
+    fn test_decode_rejects_non_https_subscription_url() {
+        use crate::varint::encode_varint;
+
+        let mut payload = tlv_bytes(0x00, &encode_varint(2).unwrap());
+        payload.extend(tlv_bytes(0x0E, b"http://vpn.example.com/subscription"));
+
+        let result = decode_tlv_payload(&payload);
+        assert!(matches!(
+            result.unwrap_err(),
+            DeepLinkError::InvalidSubscriptionUrl(_)
+        ));
+    }
+
+    #[test]
+    fn test_decode_v1_link_with_required_fields_accepted() {
+        use crate::varint::encode_varint;
+
+        let mut payload = tlv_bytes(0x00, &encode_varint(1).unwrap());
+        payload.extend(tlv_bytes(0x01, b"vpn.example.com"));
+        payload.extend(tlv_bytes(0x02, b"1.2.3.4:443"));
+        payload.extend(tlv_bytes(0x05, b"alice"));
+        payload.extend(tlv_bytes(0x06, b"s3cret"));
+
+        let config = decode_tlv_payload(&payload).unwrap();
+        assert_eq!(config.hostname.as_deref(), Some("vpn.example.com"));
+        assert_eq!(config.subscription_url, None);
+    }
+
+    #[test]
+    fn test_decode_v1_link_missing_required_field_rejected() {
+        use crate::varint::encode_varint;
+
+        // No password tag and no subscription_url: still a hard error.
+        let mut payload = tlv_bytes(0x00, &encode_varint(1).unwrap());
+        payload.extend(tlv_bytes(0x01, b"vpn.example.com"));
+        payload.extend(tlv_bytes(0x02, b"1.2.3.4:443"));
+        payload.extend(tlv_bytes(0x05, b"alice"));
+
+        let result = decode_tlv_payload(&payload);
+        assert!(matches!(
+            result.unwrap_err(),
+            DeepLinkError::MissingRequiredField("password")
+        ));
+    }
+
+    #[test]
+    fn test_decode_rejects_version_3() {
+        use crate::varint::encode_varint;
+
+        let mut payload = tlv_bytes(0x00, &encode_varint(3).unwrap());
+        payload.extend(tlv_bytes(0x0E, b"https://vpn.example.com/subscription"));
+
+        let result = decode_tlv_payload(&payload);
+        assert!(matches!(
+            result.unwrap_err(),
+            DeepLinkError::UnsupportedVersion {
+                found: 3,
+                max_supported: 2
+            }
+        ));
+    }
+
+    #[test]
+    fn test_auth_key_roundtrip() {
+        let config = DeepLinkConfig::builder()
+            .hostname("vpn.example.com".to_string())
+            .addresses(vec!["1.2.3.4:443".to_string()])
+            .username("alice".to_string())
+            .password("secret".to_string())
+            .client_random_auth_key(Some("aabbccdd".to_string()))
+            .build()
+            .unwrap();
+
+        let uri = crate::encode::encode(&config).unwrap();
+        let decoded = crate::decode(&uri).unwrap();
+        assert_eq!(decoded.client_random_auth_key, Some("aabbccdd".to_string()));
+    }
+
+    #[test]
+    fn test_auth_key_none_omitted() {
+        let config = DeepLinkConfig::builder()
+            .hostname("vpn.example.com".to_string())
+            .addresses(vec!["1.2.3.4:443".to_string()])
+            .username("alice".to_string())
+            .password("secret".to_string())
+            .build()
+            .unwrap();
+
+        let uri = crate::encode::encode(&config).unwrap();
+        let decoded = crate::decode(&uri).unwrap();
+        assert_eq!(decoded.client_random_auth_key, None);
+    }
+
+    #[test]
+    fn test_tls_profile_roundtrip() {
+        let config = DeepLinkConfig::builder()
+            .hostname("vpn.example.com".to_string())
+            .addresses(vec!["1.2.3.4:443".to_string()])
+            .username("alice".to_string())
+            .password("secret".to_string())
+            .tls_profile(Some(TlsProfile::Safari))
+            .build()
+            .unwrap();
+
+        let uri = crate::encode::encode(&config).unwrap();
+        let decoded = crate::decode(&uri).unwrap();
+        assert_eq!(decoded.tls_profile, Some(TlsProfile::Safari));
+    }
+
+    #[test]
+    fn test_tls_profile_none_omitted() {
+        let config = DeepLinkConfig::builder()
+            .hostname("vpn.example.com".to_string())
+            .addresses(vec!["1.2.3.4:443".to_string()])
+            .username("alice".to_string())
+            .password("secret".to_string())
+            .build()
+            .unwrap();
+
+        let uri = crate::encode::encode(&config).unwrap();
+        let decoded = crate::decode(&uri).unwrap();
+        assert_eq!(decoded.tls_profile, None);
+    }
+
+    #[test]
+    fn test_tls_profile_unknown_byte_rejected() {
+        let config = DeepLinkConfig::builder()
+            .hostname("vpn.example.com".to_string())
+            .addresses(vec!["1.2.3.4:443".to_string()])
+            .username("alice".to_string())
+            .password("secret".to_string())
+            .build()
+            .unwrap();
+
+        let mut payload = crate::encode::encode_tlv_payload(&config).unwrap();
+        payload.extend_from_slice(&[0x10, 0x01, 0x07]);
+
+        assert!(decode_tlv_payload(&payload).is_err());
+    }
+
+    #[test]
+    fn test_tls_profile_empty_value_rejected() {
+        let config = DeepLinkConfig::builder()
+            .hostname("vpn.example.com".to_string())
+            .addresses(vec!["1.2.3.4:443".to_string()])
+            .username("alice".to_string())
+            .password("secret".to_string())
+            .build()
+            .unwrap();
+
+        let mut payload = crate::encode::encode_tlv_payload(&config).unwrap();
+        payload.extend_from_slice(&[0x10, 0x00]);
+
+        assert!(decode_tlv_payload(&payload).is_err());
+    }
+
+    #[test]
+    fn test_auth_key_invalid_hex_decode() {
+        let mut parser = TlvParser::new(&[0x0F, 0x07, b'n', b'o', b't', b'h', b'e', b'x', b'x']);
+        let (tag, value) = parser.next_field().unwrap().unwrap();
+        assert_eq!(tag, Some(TlvTag::ClientRandomAuthKey));
+        let result = hex::decode(String::from_utf8(value).unwrap());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_empty_string_fields_roundtrip() {
+        let config = DeepLinkConfig {
+            hostname: Some("vpn.example.com".to_string()),
+            addresses: vec!["1.2.3.4:443".to_string()],
+            username: Some("alice".to_string()),
+            password: Some("secret".to_string()),
+            client_random_prefix: Some(String::new()),
+            client_random_auth_key: Some(String::new()),
+            tls_profile: None,
+            custom_sni: Some(String::new()),
+            has_ipv6: true,
+            skip_verification: false,
+            certificate: None,
+            upstream_protocol: Protocol::Http2,
+            anti_dpi: false,
+            name: Some(String::new()),
+            dns_upstreams: vec![],
+            subscription_url: None,
+        };
+
+        let uri = crate::encode::encode(&config).unwrap();
+        let decoded = crate::decode(&uri).unwrap();
+
+        // Some("") encodes as "field omitted" for prefix and auth key, so
+        // decode returns None. This documents that behavior.
+        assert_eq!(decoded.client_random_prefix, None);
+        assert_eq!(decoded.client_random_auth_key, None);
+        assert_eq!(decoded.tls_profile, None);
     }
 }

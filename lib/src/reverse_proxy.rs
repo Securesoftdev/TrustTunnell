@@ -129,7 +129,7 @@ async fn handle_stream(
         .await
         .map_err(|e| match e {
             tunnel::ConnectionError::Io(e) => e,
-            _ => io::Error::new(ErrorKind::Other, format!("{}", e)),
+            _ => io::Error::other(format!("{}", e)),
         })?;
 
     let mut request_headers = request.clone_request();
@@ -241,7 +241,7 @@ async fn handle_stream(
         }
 
         let mut client_sink = respond.send_response(response, false)?.into_pipe_sink();
-        write_all(&mut client_sink, body.freeze()).await?;
+        client_sink.write_all(body.freeze()).await?;
         client_sink.eof()?;
         return Ok(());
     }
@@ -281,10 +281,10 @@ async fn handle_stream(
             }
             let response = response_opt
                 .take()
-                .ok_or_else(|| io::Error::new(ErrorKind::Other, "missing response"))?;
+                .ok_or_else(|| io::Error::other("missing response"))?;
             let respond = respond_opt
                 .take()
-                .ok_or_else(|| io::Error::new(ErrorKind::Other, "missing respond"))?;
+                .ok_or_else(|| io::Error::other("missing respond"))?;
             *client_sink = Some(respond.send_response(response, false)?.into_pipe_sink());
             Ok(())
         };
@@ -334,7 +334,7 @@ async fn handle_stream(
                     }
                     ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink)?;
                     if let Some(sink) = client_sink.as_mut() {
-                        write_all(sink, buffered_body.split().freeze()).await?;
+                        sink.write_all(buffered_body.split().freeze()).await?;
                     }
                 }
                 ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink)?;
@@ -361,7 +361,7 @@ async fn handle_stream(
                     // Fall back to streaming without a known length.
                     ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink)?;
                     if let Some(sink) = client_sink.as_mut() {
-                        write_all(sink, buffered_body.split().freeze()).await?;
+                        sink.write_all(buffered_body.split().freeze()).await?;
                     }
                 }
                 continue;
@@ -369,13 +369,13 @@ async fn handle_stream(
 
             ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink)?;
             if let Some(sink) = client_sink.as_mut() {
-                write_all(sink, data).await?;
+                sink.write_all(data).await?;
             }
         }
     }
 
     let mut client_sink = respond.send_response(response, false)?.into_pipe_sink();
-    write_all(&mut client_sink, chunk).await?;
+    client_sink.write_all(chunk).await?;
     server_source.consume(chunk_len)?;
 
     if let Some(mut remaining) = content_length.and_then(|x| x.checked_sub(chunk_len)) {
@@ -390,7 +390,7 @@ async fn handle_stream(
                 pipe::Data::Chunk(chunk) => {
                     server_source.consume(chunk.len())?;
                     let to_send = std::cmp::min(chunk.len(), remaining);
-                    write_all(&mut client_sink, chunk.slice(..to_send)).await?;
+                    client_sink.write_all(chunk.slice(..to_send)).await?;
                     remaining -= to_send;
                 }
                 pipe::Data::Eof => break,
@@ -426,17 +426,6 @@ async fn handle_stream(
     }
 }
 
-async fn write_all(sink: &mut Box<dyn pipe::Sink>, mut data: bytes::Bytes) -> io::Result<()> {
-    while !data.is_empty() {
-        let before = data.len();
-        data = sink.write(data)?;
-        if data.len() == before || !data.is_empty() {
-            sink.wait_writable().await?;
-        }
-    }
-    Ok(())
-}
-
 fn send_bad_gateway(
     respond: Box<dyn http_codec::PendingRespond>,
     version: http::Version,
@@ -445,7 +434,7 @@ fn send_bad_gateway(
         .status(http::StatusCode::BAD_GATEWAY)
         .version(version)
         .body(())
-        .map_err(|e| io::Error::new(ErrorKind::Other, format!("bad gateway: {}", e)))?;
+        .map_err(|e| io::Error::other(format!("bad gateway: {}", e)))?;
     let (parts, _) = response.into_parts();
     respond.send_response(parts, true).map(|_| ())
 }

@@ -7,7 +7,8 @@
 </p>
 
 <p align="center"><a href="#clients">Clients</a>
-  · <a href="https://agrd.io/ios_trusttunnel">App store</a>
+  · <a href="https://agrd.io/ios_trusttunnel">App Store (iOS)</a>
+  · <a href="https://agrd.io/macos_trusttunnel">App Store (macOS)</a>
   · <a href="https://agrd.io/android_trusttunnel">Play store</a>
 </p>
 
@@ -36,7 +37,6 @@
     - [Endpoint setup](#endpoint-setup)
         - [Install the endpoint](#install-the-endpoint)
         - [Updating the endpoint](#updating-the-endpoint)
-        - [TrustTunnel Flutter Client 1.0 Warning](#trusttunnel-flutter-client-10-warning)
         - [Endpoint configuration wizard](#endpoint-configuration-wizard)
         - [Let's Encrypt certificate lifecycle](#lets-encrypt-certificate-lifecycle)
         - [Running endpoint](#running-endpoint)
@@ -84,6 +84,12 @@ and the [GUI application][trusttunnel-flutter-client].
 
 - **Platform Compatibility**: The server is compatible with Linux and macOS.
   The client is available for Android, Apple, Windows, and Linux.
+
+- **Subscription Endpoint**: Optionally serve a per-user subscription URL over
+  HTTPS. When `[subscription]` is enabled in `vpn.toml`, each client can fetch
+  its own JSON configuration (connection parameters, credentials, DNS upstreams,
+  and more) over HTTPS using HTTP Basic Auth, enabling self-service and
+  auto-refreshing client configuration without manual file redistribution.
 
 ---
 
@@ -160,26 +166,17 @@ directory (`/opt/trusttunnel` by default, or the directory you specified with `-
 > sudo systemctl start trusttunnel
 > ```
 
-#### TrustTunnel Flutter Client 1.0 Warning
-
-> [!WARNING]
-> TrustTunnel Flutter Client **doesn't support** self-signed certificates **yet**.
-> If you want to use the TrustTunnel Flutter Client, you should have a valid
-> certificate issued by a publicly trusted Certificate Authority (CA) associated
-> with a registered domain for the IP address of the endpoint. Otherwise,
-> the TrustTunnel Flutter Client will be unable to connect to the endpoint.
-
 #### Endpoint configuration wizard
 
 Please refer to the [CONFIGURATION.md](CONFIGURATION.md) for the more detailed
 documentation on how to configure the endpoint.
 
-The installation directory contains `setup_wizard` binary that helps generate
-the config files required for the endpoint to run:
+The endpoint binary includes the setup wizard that helps generate the config
+files required for the endpoint to run:
 
 ```bash
 cd /opt/trusttunnel/
-./setup_wizard -h
+./trusttunnel_endpoint --setup-wizard -h
 ```
 
 The setup wizard supports interactive mode, so you could run it and it will ask
@@ -187,7 +184,7 @@ for data required for endpoint configuration.
 
 ```bash
 cd /opt/trusttunnel/
-sudo ./setup_wizard
+sudo ./trusttunnel_endpoint --setup-wizard
 ```
 
 > [!NOTE]
@@ -222,9 +219,9 @@ values you could safely use:
         - A registered domain pointing to your server's IP address
         - Port 80 accessible from the internet (for HTTP-01 challenge), or
         - Ability to add DNS TXT records (for DNS-01 challenge)
-    - **Generate a self-signed certificate** - suitable for testing or when using
-      the CLI client only. Note: The Flutter client does not support self-signed
-      certificates **yet**.
+    - **Generate a self-signed certificate** - supported by both the CLI client
+      and the Flutter client. The generated certificate is automatically embedded
+      into the exported client configuration.
     - **Provide path to existing certificate** - use your own certificate files
       obtained from another CA or tool like [certbot][certbot].
 - **Path to a file to store the TLS hosts settings** - path to store the TLS host settings file.
@@ -316,6 +313,67 @@ cd /opt/trusttunnel/
 
 This outputs a TOML configuration file suitable for the CLI client.
 
+##### Subscription URL
+
+The endpoint can serve a per-user subscription URL over HTTPS. When the
+`[subscription]` section is enabled in `vpn.toml`, each client can fetch its own
+JSON configuration — connection parameters, credentials, DNS upstreams, custom
+SNI, and client random prefix — over HTTPS using HTTP Basic Auth against
+`credentials.toml`. This lets a client provision and refresh its configuration
+directly from the endpoint from a single URL, without manual file
+redistribution.
+
+When `[subscription]` is enabled, the client config export (both
+`--format toml` and `--format deeplink`) additionally includes a
+`subscription_url` field of the form:
+
+```text
+https://<username>:<password>@<host><path>
+```
+
+The embedded credentials belong to the client named by `-c <client_name>` (read
+from `credentials.toml`); the host and path come from the `hostname` and `path`
+keys of the `[subscription]` section (`/subscription` by default). Characters
+outside the RFC 3986 unreserved set are percent-encoded, so the URL stays valid
+even when a username or password contains `:`, `@`, `/`, or other reserved
+characters.
+
+To override the base URL — for example, when the endpoint is reachable through a
+reverse proxy or a different public hostname — pass
+`--subscription-url <base_url>`:
+
+```shell
+./trusttunnel_endpoint vpn.toml hosts.toml -c <client_name> -a <address> \
+    --format toml --subscription-url https://sub.example.org/my-sub
+```
+
+Only the base URL (scheme, host, and path) is overridden; the credentials are
+always embedded from `credentials.toml`.
+
+With `--format deeplink` (the default), the subscription URL is embedded in
+the deep link (deep-link format version 2). Clients that support it keep
+their configuration current by fetching the URL.
+
+To export a minimal link that contains only the subscription URL (no static
+connection parameters), pass `--subscription-only`:
+
+```shell
+./trusttunnel_endpoint vpn.toml hosts.toml -c <client_name> -a <address> \
+    --format deeplink --subscription-only
+```
+
+Clients importing a subscription-only link must fetch the subscription before
+they can connect. Because such link carries no embedded certificate, the
+export fails unless the certificate of the subscription host is verifiable by
+system CAs (the check is skipped when `--subscription-url` overrides the URL).
+Note that a deep link carrying a subscription URL embeds
+HTTP Basic Auth credentials; treat such links as secrets.
+
+The `[subscription]` section is hot-reloaded on `SIGHUP`; if the reloaded
+section fails to parse or validate, the previous configuration is kept. See
+[CONFIGURATION.md](CONFIGURATION.md#subscription-settings) for the full
+reference.
+
 Both formats contain all necessary information to connect to the endpoint. See the
 [TrustTunnel Flutter Client documentation][trusttunnel-flutter-configuration] for setup instructions.
 
@@ -386,21 +444,21 @@ in your installation directory.
 
 #### Client configuration wizard
 
-The installation directory contains `setup_wizard` binary that helps generate
-the config files required for the client to run.
+The client binary includes the setup wizard that helps generate the config
+files required for the client to run.
 
 ##### Linux / macOS
 
 ```bash
 cd /opt/trusttunnel_client/
-./setup_wizard -h
+./trusttunnel_client --setup-wizard -h
 ```
 
 To configure the client to use the config that was generated by endpoint, run
 the following command:
 
 ```bash
-./setup_wizard --mode non-interactive \
+./trusttunnel_client --setup-wizard --mode non-interactive \
      --endpoint_config <endpoint_config> \
      --settings trusttunnel_client.toml
 ```
@@ -408,7 +466,7 @@ the following command:
 ##### Windows
 
 ```cmd
-setup_wizard.exe --mode non-interactive ^
+trusttunnel_client.exe --setup-wizard --mode non-interactive ^
     --endpoint_config <endpoint_config> ^
     --settings trusttunnel_client.toml
 ```
@@ -468,7 +526,10 @@ Administrator privileges are required to set up routes and the TUN interface.
 
 [TrustTunnel Flutter Client][trusttunnel-flutter-client] —
 iOS, Android (macOS, Windows — coming soon).
-Available on [App Store][app-store] and [Play Store][play-store].
+Available on [App Store][app-store]* and [Play Store][play-store].
+
+> [!NOTE]
+> \* In some countries, the iOS app is not available in the App Store. You may need an Apple ID from another country to download it. [Learn how to change your App Store country](https://change-appstore-country.com/).
 
 ### Community
 
@@ -478,9 +539,17 @@ Available on [App Store][app-store] and [Play Store][play-store].
 
 #### GUI
 
+[Trusty](https://github.com/Meddelin/trusty) - A cross-platform GUI client built with Flutter (Windows stable, macOS alpha). Features include real-time logs, 1-click SSH server deployment, and split-tunneling domain groups auto-discovery.
+
 [TrustTunnel-GUI-Client](https://github.com/blazuryk/TrustTunnel-GUI-Client) — Windows GUI client, implemented as a Python wrapper for [TrustTunnel Client][trusttunnel-client]
 
-[Surge](https://nssurge.com) — (Commercial) macOS and iOS network toolbox with experimental TrustTunnel support
+[Surge](https://nssurge.com) — macOS and iOS network toolbox with experimental TrustTunnel support. (Commercial)
+
+[FireTunnel](https://github.com/pnsrc/firetunnel) - A cross-platform client written in QT used modified [TrustTunnel Client](https://github.com/pnsrc/TrustTunnelClient/)
+
+[FreeTunnel](https://github.com/dimmmmmmmer/freetunnel) — A free, open-source desktop client for Windows, macOS, and Linux with a native Qt 6 interface, built on the official [TrustTunnel Client][trusttunnel-client]. One-click connect, split tunneling, kill switch, system tray, and signed auto-updates.
+
+[Shadowrocket](https://shadowlaunch.com) — Rule based proxy utility client for iPhone/iPad with TrustTunnel support. (Commercial)
 
 ## See Also
 

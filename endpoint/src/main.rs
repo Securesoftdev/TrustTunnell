@@ -15,8 +15,9 @@ use trusttunnel::settings::{LkSignedAuthMode, Settings};
 use trusttunnel::shutdown::Shutdown;
 use trusttunnel::{log_utils, settings};
 
-const VERSION_STRING: &str = env!("CARGO_PKG_VERSION");
+const VERSION_STRING: &str = env!("TRUSTTUNNEL_VERSION");
 const VERSION_PARAM_NAME: &str = "v_e_r_s_i_o_n_do_not_change_this_name_it_will_break";
+const SETUP_WIZARD_PARAM_NAME: &str = "setup-wizard";
 const LOG_LEVEL_PARAM_NAME: &str = "log_level";
 const LOG_FILE_PARAM_NAME: &str = "log_file";
 const SETTINGS_PARAM_NAME: &str = "settings";
@@ -25,6 +26,7 @@ const CLIENT_CONFIG_PARAM_NAME: &str = "client_config";
 const ADDRESS_PARAM_NAME: &str = "address";
 const CUSTOM_SNI_PARAM_NAME: &str = "custom_sni";
 const CLIENT_RANDOM_PREFIX_PARAM_NAME: &str = "client_random_prefix";
+const CLIENT_RANDOM_AUTH_KEY_PARAM_NAME: &str = "client_random_auth_key";
 const GENERATE_CLIENT_RANDOM_PREFIX_PARAM_NAME: &str = "generate_client_random_prefix";
 const PREFIX_LENGTH_PARAM_NAME: &str = "prefix_length";
 const PREFIX_PERCENT_PARAM_NAME: &str = "prefix_percent";
@@ -32,6 +34,8 @@ const PREFIX_MASK_PARAM_NAME: &str = "prefix_mask";
 const FORMAT_PARAM_NAME: &str = "format";
 const NAME_PARAM_NAME: &str = "name";
 const DNS_UPSTREAM_PARAM_NAME: &str = "dns_upstream";
+const SUBSCRIPTION_URL_PARAM_NAME: &str = "subscription_url";
+const SUBSCRIPTION_ONLY_PARAM_NAME: &str = "subscription_only";
 const SENTRY_DSN_PARAM_NAME: &str = "sentry_dsn";
 const THREADS_NUM_PARAM_NAME: &str = "threads_num";
 const TRUSTTUNNEL_QR_URL: &str = "https://trusttunnel.org/qr.html";
@@ -139,6 +143,26 @@ fn build_authenticator(settings: &Settings) -> Option<Arc<dyn Authenticator>> {
 }
 
 fn main() {
+    let mut args = std::env::args_os();
+    let _program = args.next();
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--setup-wizard")) {
+        let wizard_args = args
+            .map(std::ffi::OsString::into_string)
+            .collect::<Result<Vec<_>, _>>();
+        let wizard_args = match wizard_args {
+            Ok(args) => args,
+            Err(_) => {
+                eprintln!("Setup wizard arguments must be valid UTF-8.");
+                std::process::exit(2);
+            }
+        };
+        let code = trusttunnel_endpoint_tools::run_from_args(
+            "trusttunnel_endpoint --setup-wizard",
+            wizard_args,
+        );
+        std::process::exit(code);
+    }
+
     let args = clap::Command::new("VPN endpoint")
         .args(&[
             // Built-in version parameter handling is deficient in that it
@@ -149,6 +173,10 @@ fn main() {
                 .long("version")
                 .action(clap::ArgAction::SetTrue)
                 .help("Print the version of this software and exit"),
+            clap::Arg::new(SETUP_WIZARD_PARAM_NAME)
+                .long("setup-wizard")
+                .action(clap::ArgAction::SetTrue)
+                .help("Run the setup wizard and exit (must be the first argument)"),
             clap::Arg::new(LOG_LEVEL_PARAM_NAME)
                 .short('l')
                 .long("loglvl")
@@ -171,15 +199,14 @@ fn main() {
                 .help("The number of worker threads. If not specified, set to the number of CPUs on the machine."),
             clap::Arg::new(SETTINGS_PARAM_NAME)
                 .action(clap::ArgAction::Set)
-                .required_unless_present(VERSION_PARAM_NAME)
+                .required_unless_present_any([VERSION_PARAM_NAME, SETUP_WIZARD_PARAM_NAME])
                 .help("Path to a settings file"),
             clap::Arg::new(TLS_HOSTS_SETTINGS_PARAM_NAME)
                 .action(clap::ArgAction::Set)
-                .required_unless_present(VERSION_PARAM_NAME)
+                .required_unless_present_any([VERSION_PARAM_NAME, SETUP_WIZARD_PARAM_NAME])
                 .help("Path to a file containing TLS hosts settings. Sending SIGHUP to the process causes reloading the settings."),
             clap::Arg::new(CLIENT_CONFIG_PARAM_NAME)
                 .action(clap::ArgAction::Set)
-                .requires(ADDRESS_PARAM_NAME)
                 .short('c')
                 .long("client_config")
                 .value_names(["client_name"])
@@ -189,7 +216,7 @@ fn main() {
                 .requires(CLIENT_CONFIG_PARAM_NAME)
                 .short('a')
                 .long("address")
-                .help("Endpoint address to be added to client's config. Accepts ip, ip:port, domain, or domain:port."),
+                .help("Endpoint address to be added to client's config. Accepts ip, ip:port, domain, or domain:port. Optional when [subscription] is enabled in vpn.toml: the subscription address is used as the fallback."),
             clap::Arg::new(CUSTOM_SNI_PARAM_NAME)
                 .action(clap::ArgAction::Set)
                 .requires(CLIENT_CONFIG_PARAM_NAME)
@@ -202,6 +229,13 @@ fn main() {
                 .short('r')
                 .long("client-random-prefix")
                 .help("TLS client random hex prefix for connection filtering. Must have a corresponding rule in rules.toml."),
+            clap::Arg::new(CLIENT_RANDOM_AUTH_KEY_PARAM_NAME)
+                .action(clap::ArgAction::Set)
+                .requires(CLIENT_CONFIG_PARAM_NAME)
+                .long("client-random-auth-key")
+                .conflicts_with(CLIENT_RANDOM_PREFIX_PARAM_NAME)
+                .conflicts_with(GENERATE_CLIENT_RANDOM_PREFIX_PARAM_NAME)
+                .help("TLS client random auth key (hex). Derives full client_random via HKDF+AES. Must have a corresponding rule with client_random_auth_key in rules.toml."),
             clap::Arg::new(GENERATE_CLIENT_RANDOM_PREFIX_PARAM_NAME)
                 .action(clap::ArgAction::SetTrue)
                 .requires(CLIENT_CONFIG_PARAM_NAME)
@@ -248,9 +282,24 @@ fn main() {
                 .short('d')
                 .long("dns-upstream")
                 .help("DNS upstream address to include in the client configuration. Can be specified multiple times."),
+            clap::Arg::new(SUBSCRIPTION_URL_PARAM_NAME)
+                .action(clap::ArgAction::Set)
+                .requires(CLIENT_CONFIG_PARAM_NAME)
+                .long("subscription-url")
+                .help("Override the subscription base URL (host and path only) in the exported client config. Credentials are always appended from credentials.toml."),
+            clap::Arg::new(SUBSCRIPTION_ONLY_PARAM_NAME)
+                .action(clap::ArgAction::SetTrue)
+                .requires(CLIENT_CONFIG_PARAM_NAME)
+                .long("subscription-only")
+                .help("With --format deeplink, export a minimal deep link that contains only the subscription URL (no static connection parameters). Requires [subscription] to be enabled in vpn.toml and the subscription host certificate to be verifiable by system CAs."),
         ])
         .disable_version_flag(true)
         .get_matches();
+
+    if args.get_flag(SETUP_WIZARD_PARAM_NAME) {
+        eprintln!("--setup-wizard must be the first argument");
+        std::process::exit(1);
+    }
 
     if args.contains_id(VERSION_PARAM_NAME)
         && Some(true) == args.get_one::<bool>(VERSION_PARAM_NAME).copied()
@@ -317,14 +366,30 @@ fn main() {
     )
     .expect("Couldn't parse the TLS hosts settings file");
 
+    let subscription_host = settings.get_subscription().as_ref().map(|sub| {
+        trusttunnel::subscription::validate_with_hosts(sub, &settings, &tls_hosts_settings)
+            .unwrap_or_else(|e| {
+                eprintln!("Error: {e:?}");
+                std::process::exit(1);
+            })
+    });
+
     if args.contains_id(CLIENT_CONFIG_PARAM_NAME) {
         let username = args.get_one::<String>(CLIENT_CONFIG_PARAM_NAME).unwrap();
         let listen_port = settings.get_listen_address().port();
-        let addresses: Vec<String> = args
+        let explicit_addresses: Vec<String> = args
             .get_many::<String>(ADDRESS_PARAM_NAME)
-            .expect("At least one address should be specified")
-            .map(|x| parse_endpoint_address(x, listen_port))
-            .collect();
+            .map(|vals| vals.cloned().collect())
+            .unwrap_or_default();
+        let addresses = select_client_addresses(
+            &explicit_addresses,
+            settings.get_subscription().as_ref(),
+            listen_port,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        });
 
         for addr in &addresses {
             if let Some(domain) = extract_domain_for_warning(addr) {
@@ -404,7 +469,7 @@ fn main() {
         };
 
         let is_generated = generated_client_random_prefix.is_some();
-        let mut client_random_prefix = generated_client_random_prefix.or_else(|| {
+        let client_random_prefix = generated_client_random_prefix.or_else(|| {
             args.get_one::<String>(CLIENT_RANDOM_PREFIX_PARAM_NAME)
                 .cloned()
         });
@@ -475,20 +540,20 @@ fn main() {
                             .unwrap_or(false)
                     });
 
-                    // Print warning and continue, do not panic because it's optional field
                     match matching_rule {
                         None => {
                             eprintln!(
-                            "Warning: No rule found in rules.toml matching client_random_prefix '{}'. This field will be ignored.",
-                            prefix
-                        );
-                            client_random_prefix = None;
+                                "Error: No rule found in rules.toml matching client_random_prefix '{}'. Add the rule first or omit --client-random-prefix.",
+                                prefix
+                            );
+                            std::process::exit(1);
                         }
                         Some(rule) if rule.action == trusttunnel::rules::RuleAction::Deny => {
                             eprintln!(
-                            "Warning: Matched rule in rules.toml for client_random_prefix '{}' has action 'deny'.",
-                            prefix
-                        );
+                                "Error: Matched rule in rules.toml for client_random_prefix '{}' has action 'deny'.",
+                                prefix
+                            );
+                            std::process::exit(1);
                         }
                         Some(_) => {}
                     }
@@ -502,6 +567,85 @@ fn main() {
             .map(|vals| vals.cloned().collect())
             .unwrap_or_default();
 
+        let subscription_url = settings.get_subscription().as_ref().and_then(|sub| {
+            if !sub.enabled {
+                return None;
+            }
+            let user = settings
+                .get_clients()
+                .iter()
+                .find(|c| c.username == *username)?;
+            let hostname = sub.hostname.as_deref()?;
+            let base: String = match args.get_one::<String>(SUBSCRIPTION_URL_PARAM_NAME) {
+                Some(override_url) => {
+                    if let Err(e) = client_config::validate_subscription_url_override(override_url)
+                    {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                    override_url.clone()
+                }
+                None => {
+                    let port = client_config::subscription_url_port(sub.address.as_deref())
+                        .map(|port| format!(":{port}"))
+                        .unwrap_or_default();
+                    format!("https://{hostname}{port}{}", sub.path.as_str())
+                }
+            };
+            Some(client_config::build_subscription_url(
+                &base,
+                &user.username,
+                &user.password,
+            ))
+        });
+
+        let subscription_enabled = subscription_url.is_some();
+
+        let subscription_only = args.get_flag(SUBSCRIPTION_ONLY_PARAM_NAME);
+        if !explicit_addresses.is_empty() && subscription_enabled && !subscription_only {
+            eprintln!(
+                "Warning: [subscription] is enabled: the exported addresses will be \
+                 rewritten on the first subscription fetch, so --address can be omitted."
+            );
+        }
+
+        let client_random_auth_key = args
+            .get_one::<String>(CLIENT_RANDOM_AUTH_KEY_PARAM_NAME)
+            .cloned();
+
+        if let Some(ref auth_key) = client_random_auth_key {
+            if !trusttunnel::rules::is_valid_hex(auth_key) {
+                // The auth key is a secret, do not log its value
+                eprintln!("Error: client_random_auth_key is not valid hex");
+                std::process::exit(1);
+            }
+            // Validate against rules.toml
+            if let Some(rules_engine) = settings.get_rules_engine() {
+                let matching_rule = rules_engine.config().rule.iter().find(|r| {
+                    r.client_random_auth_key
+                        .as_ref()
+                        .map(|s| s.to_lowercase())
+                        .as_deref()
+                        == Some(auth_key.to_lowercase().as_str())
+                });
+                match matching_rule {
+                    None => {
+                        // The auth key is a secret, do not log its value
+                        eprintln!(
+                            "Error: No rule found in rules.toml with matching client_random_auth_key. \
+                             Add the rule first or omit --client-random-auth-key."
+                        );
+                        std::process::exit(1);
+                    }
+                    Some(rule) if rule.action == trusttunnel::rules::RuleAction::Deny => {
+                        eprintln!("Error: Matched rule in rules.toml for client_random_auth_key has action 'deny'.");
+                        std::process::exit(1);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
         let client_config = client_config::build(
             username,
             addresses,
@@ -509,8 +653,10 @@ fn main() {
             &tls_hosts_settings,
             custom_sni,
             client_random_prefix,
+            client_random_auth_key,
             name,
             dns_upstreams,
+            subscription_url,
         );
 
         let format = args
@@ -518,23 +664,64 @@ fn main() {
             .map(String::as_str)
             .unwrap_or("deeplink");
 
+        if subscription_only && format != "deeplink" {
+            eprintln!("Error: --subscription-only is only valid with --format deeplink.");
+            std::process::exit(1);
+        }
+        if subscription_only && !subscription_enabled {
+            eprintln!(
+                "Error: --subscription-only requires [subscription] to be enabled in vpn.toml."
+            );
+            std::process::exit(1);
+        }
+        if subscription_only
+            && args
+                .get_one::<String>(SUBSCRIPTION_URL_PARAM_NAME)
+                .is_none()
+        {
+            if let Some(host) = subscription_host {
+                let system_verifiable = trusttunnel::cert_verification::CertificateVerifier::new()
+                    .ok()
+                    .map(|verifier| {
+                        verifier.is_system_verifiable(&host.cert_chain_path, &host.hostname)
+                    })
+                    .unwrap_or(false);
+                if !system_verifiable {
+                    eprintln!(
+                        "Error: --subscription-only requires the certificate of the subscription \
+                         host '{}' to be verifiable by system CAs. Export without \
+                         --subscription-only so the certificate is embedded in the deep link.",
+                        host.hostname
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+
         match format {
             "toml" => {
                 println!("{}", client_config.compose_toml());
             }
-            "deeplink" => match client_config.compose_deeplink() {
-                Ok(deep_link) => {
-                    println!("{deep_link}");
-                    println!(
-                        "\nTo connect on mobile, you can scan QR code on the page: {TRUSTTUNNEL_QR_URL}#tt={}",
-                        deep_link.strip_prefix("tt://?").unwrap()
-                    );
+            "deeplink" => {
+                let deeplink = if subscription_only {
+                    client_config.compose_deeplink_subscription_only()
+                } else {
+                    client_config.compose_deeplink()
+                };
+                match deeplink {
+                    Ok(deep_link) => {
+                        println!("{deep_link}");
+                        println!(
+                            "\nTo connect on mobile, you can scan QR code on the page: {TRUSTTUNNEL_QR_URL}#tt={}",
+                            deep_link.strip_prefix("tt://?").unwrap()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("Error generating deep-link: {}", e);
+                        std::process::exit(1);
+                    }
                 }
-                Err(e) => {
-                    eprintln!("Error generating deep-link: {}", e);
-                    std::process::exit(1);
-                }
-            },
+            }
             _ => {
                 eprintln!(
                     "Error: unsupported format '{}'. Use 'toml' or 'deeplink'.",
@@ -576,8 +763,9 @@ fn main() {
         async move { core.listen().await }
     };
 
-    let reload_tls_hosts_task = {
+    let reload_tls_hosts_and_subscription_task = {
         let tls_hosts_settings_path = tls_hosts_settings_path.clone();
+        let settings_path = settings_path.clone();
         async move {
             let mut sighup_listener = signal::unix::signal(signal::unix::SignalKind::hangup())
                 .expect("Couldn't start SIGHUP listener");
@@ -592,9 +780,36 @@ fn main() {
                 )
                 .expect("Couldn't parse the TLS hosts settings file");
 
-                core.reload_tls_hosts_settings(tls_hosts_settings)
+                core.reload_tls_hosts_settings(tls_hosts_settings.clone())
                     .expect("Couldn't apply new settings");
                 info!("TLS hosts settings are successfully reloaded");
+
+                info!("Reloading subscription settings");
+                let subscription = std::fs::read_to_string(&settings_path).and_then(|contents| {
+                    extract_subscription(&contents).map_err(|e| {
+                        std::io::Error::other(format!(
+                            "Couldn't parse the subscription section: {}",
+                            e
+                        ))
+                    })
+                });
+                match subscription {
+                    Ok(sub) => {
+                        if let Err(e) = core.reload_subscription_settings(sub, &tls_hosts_settings)
+                        {
+                            error!(
+                                "Failed to reload subscription settings: {}; keeping previous",
+                                e
+                            );
+                        } else {
+                            info!("Subscription settings are successfully reloaded");
+                        }
+                    }
+                    Err(e) => error!(
+                        "Failed to reload subscription settings: {}; keeping previous",
+                        e
+                    ),
+                }
             }
         }
     };
@@ -615,8 +830,8 @@ fn main() {
                     1
                 }
             },
-            _ = reload_tls_hosts_task => {
-                error!("Error while reloading TLS hosts");
+            _ = reload_tls_hosts_and_subscription_task => {
+                error!("Error while reloading TLS hosts and subscription");
                 1
             },
             _ = interrupt_task => {
@@ -698,6 +913,31 @@ fn extract_rules_file_path(settings_contents: &str, settings_path: &str) -> Opti
     Some(settings_dir.join(path))
 }
 
+/// Select the `addresses` list for the exported client config: explicit
+/// `--address` values, or the `[subscription] address` as fallback.
+fn select_client_addresses(
+    explicit: &[String],
+    subscription: Option<&trusttunnel::subscription::SubscriptionSettings>,
+    listen_port: u16,
+) -> std::io::Result<Vec<String>> {
+    if !explicit.is_empty() {
+        return Ok(explicit
+            .iter()
+            .map(|a| parse_endpoint_address(a, listen_port))
+            .collect());
+    }
+    let address = subscription
+        .filter(|sub| sub.enabled)
+        .and_then(|sub| sub.address.as_deref())
+        .ok_or_else(|| {
+            std::io::Error::other(
+                "no --address specified and [subscription] is not usable as a fallback \
+                 (requires enabled = true and hostname and address set in vpn.toml)",
+            )
+        })?;
+    Ok(vec![parse_endpoint_address(address, listen_port)])
+}
+
 /// Parse an endpoint address string into a normalized `host:port` format.
 ///
 /// Accepts the following formats:
@@ -727,6 +967,25 @@ fn parse_endpoint_address(input: &str, default_port: u16) -> String {
     } else {
         format!("{input}:{default_port}")
     }
+}
+
+#[derive(serde::Deserialize)]
+struct SubscriptionOnly {
+    #[serde(default)]
+    subscription: Option<trusttunnel::subscription::SubscriptionSettings>,
+}
+
+/// Extract just the `[subscription]` section from `vpn.toml` contents.
+///
+/// Re-parsing the whole `Settings` would re-read `credentials.toml` and
+/// re-validate unrelated fields; this wrapper ignores all other keys (serde
+/// ignores unknown fields by default) and only validates `[subscription]` via
+/// `Core::reload_subscription_settings`.
+fn extract_subscription(
+    contents: &str,
+) -> Result<Option<trusttunnel::subscription::SubscriptionSettings>, toml::de::Error> {
+    let only: SubscriptionOnly = toml::from_str(contents)?;
+    Ok(only.subscription)
 }
 
 #[cfg(test)]
@@ -988,5 +1247,79 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&rules_path);
+    }
+
+    #[test]
+    fn extract_subscription_parses_enabled_section() {
+        let toml = "[subscription]\nenabled = true\nhostname = \"vpn.example.com\"\naddress = \"1.2.3.4:443\"\n";
+        let sub = extract_subscription(toml).unwrap().unwrap();
+        assert!(sub.enabled);
+        assert_eq!(sub.hostname.as_deref(), Some("vpn.example.com"));
+        assert_eq!(sub.path, "/subscription");
+    }
+
+    #[test]
+    fn extract_subscription_returns_none_when_absent() {
+        let toml = "listen_address = \"0.0.0.0:443\"\n";
+        assert!(extract_subscription(toml).unwrap().is_none());
+    }
+
+    #[test]
+    fn extract_subscription_ignores_other_keys() {
+        let toml = "listen_address = \"0.0.0.0:443\"\n[subscription]\nenabled = true\n";
+        let sub = extract_subscription(toml).unwrap().unwrap();
+        assert!(sub.enabled);
+    }
+
+    fn sub_settings(
+        enabled: bool,
+        hostname: Option<&str>,
+        address: Option<&str>,
+    ) -> trusttunnel::subscription::SubscriptionSettings {
+        trusttunnel::subscription::SubscriptionSettings {
+            enabled,
+            hostname: hostname.map(str::to_string),
+            address: address.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn select_addresses_explicit_wins() {
+        let explicit = vec!["1.2.3.4:443".to_string(), "10.0.0.1:8443".to_string()];
+        let sub = sub_settings(true, Some("vpn.example.com"), Some("5.6.7.8:443"));
+        let result = select_client_addresses(&explicit, Some(&sub), 443).unwrap();
+        assert_eq!(result, explicit);
+    }
+
+    #[test]
+    fn select_addresses_falls_back_to_subscription() {
+        let sub = sub_settings(true, Some("vpn.example.com"), Some("5.6.7.8:8000"));
+        let result = select_client_addresses(&[], Some(&sub), 443).unwrap();
+        assert_eq!(result, vec!["5.6.7.8:8000".to_string()]);
+    }
+
+    #[test]
+    fn select_addresses_subscription_fallback_gets_listen_port_when_missing() {
+        let sub = sub_settings(true, Some("vpn.example.com"), Some("5.6.7.8"));
+        let result = select_client_addresses(&[], Some(&sub), 8443).unwrap();
+        assert_eq!(result, vec!["5.6.7.8:8443".to_string()]);
+    }
+
+    #[test]
+    fn select_addresses_errors_without_address_and_subscription() {
+        assert!(select_client_addresses(&[], None, 443).is_err());
+    }
+
+    #[test]
+    fn select_addresses_errors_when_subscription_disabled() {
+        let sub = sub_settings(false, Some("vpn.example.com"), Some("5.6.7.8:443"));
+        assert!(select_client_addresses(&[], Some(&sub), 443).is_err());
+    }
+
+    #[test]
+    fn select_addresses_errors_when_subscription_has_no_address() {
+        let sub = sub_settings(true, Some("vpn.example.com"), None);
+        assert!(select_client_addresses(&[], Some(&sub), 443).is_err());
     }
 }

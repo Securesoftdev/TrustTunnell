@@ -1,7 +1,7 @@
 name: Run tests and lint
 
 env:
-  RUST_CHANNEL: 1.88
+  RUST_CHANNEL: 1.95
 
 on:
   push:

@@ -475,7 +475,7 @@ pub(crate) async fn listen(
         x = shutdown_notification.wait() => {
             match x {
                 Ok(_) => Ok(()),
-                Err(e) => Err(io::Error::new(ErrorKind::Other, format!("{}", e))),
+                Err(e) => Err(io::Error::other(format!("{}", e))),
             }
         }
         x = listen_inner(context, log_chain) => x,
@@ -674,7 +674,158 @@ async fn handle_metrics_collect(
 fn prometheus_to_io_error(e: prometheus::Error) -> io::Error {
     match e {
         prometheus::Error::Io(e) => e,
-        e => io::Error::new(ErrorKind::Other, e.to_string()),
+        e => io::Error::other(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metrics(per_client: bool) -> Arc<Metrics> {
+        Metrics::new(per_client).unwrap()
+    }
+
+    fn output(metrics: &Metrics) -> String {
+        let (_, body) = metrics.collect();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn per_user_bytes_recorded_when_enabled() {
+        let m = metrics(true);
+        m.add_inbound_bytes(Protocol::Http2, Some("alice"), 100);
+        m.add_outbound_bytes(Protocol::Http2, Some("alice"), 200);
+
+        let out = output(&m);
+        assert!(out.contains("inbound_traffic_bytes{protocol_type=\"HTTP2\"} 100"));
+        assert!(out.contains("outbound_traffic_bytes{protocol_type=\"HTTP2\"} 200"));
+        assert!(out.contains("inbound_traffic_bytes_per_user{username=\"alice\"} 100"));
+        assert!(out.contains("outbound_traffic_bytes_per_user{username=\"alice\"} 200"));
+    }
+
+    #[test]
+    fn per_user_bytes_not_recorded_when_disabled() {
+        let m = metrics(false);
+        m.add_inbound_bytes(Protocol::Http2, Some("alice"), 100);
+        m.add_outbound_bytes(Protocol::Http2, Some("alice"), 200);
+
+        let out = output(&m);
+        assert!(out.contains("inbound_traffic_bytes{protocol_type=\"HTTP2\"} 100"));
+        assert!(!out.contains("_per_user"));
+    }
+
+    #[test]
+    fn session_guard_balances_gauges_on_drop() {
+        let m = metrics(true);
+        {
+            let _guard = m.clone().client_sessions_counter(
+                Protocol::Http2,
+                "conn1".into(),
+                Some("alice".into()),
+            );
+            let out = output(&m);
+            assert!(out.contains("client_sessions{protocol_type=\"HTTP2\"} 1"));
+            assert!(out.contains(
+                "client_sessions_per_user{protocol_type=\"HTTP2\",username=\"alice\"} 1"
+            ));
+            assert!(m.clients.lock().unwrap().contains_key("conn1"));
+        }
+
+        let out = output(&m);
+        assert!(out.contains("client_sessions{protocol_type=\"HTTP2\"} 0"));
+        assert!(
+            out.contains("client_sessions_per_user{protocol_type=\"HTTP2\",username=\"alice\"} 0")
+        );
+        assert!(!m.clients.lock().unwrap().contains_key("conn1"));
+    }
+
+    #[test]
+    fn session_guard_disabled_does_not_touch_per_user() {
+        let m = metrics(false);
+        {
+            let _guard = m.clone().client_sessions_counter(
+                Protocol::Http2,
+                "conn1".into(),
+                Some("alice".into()),
+            );
+            let out = output(&m);
+            assert!(out.contains("client_sessions{protocol_type=\"HTTP2\"} 1"));
+            assert!(!out.contains("_per_user"));
+        }
+    }
+
+    #[test]
+    fn transfer_session_username_relabels_gauge() {
+        let m = metrics(true);
+        let _guard = m
+            .clone()
+            .client_sessions_counter(Protocol::Http2, "conn1".into(), None);
+
+        m.transfer_session_username(Protocol::Http2, "conn1", Some("bob".into()));
+        let out = output(&m);
+        assert!(
+            out.contains("client_sessions_per_user{protocol_type=\"HTTP2\",username=\"bob\"} 1")
+        );
+        assert!(out.contains("client_sessions_per_user{protocol_type=\"HTTP2\",username=\"\"} 0"));
+
+        // Transferring to the same username is a no-op.
+        m.transfer_session_username(Protocol::Http2, "conn1", Some("bob".into()));
+        let out = output(&m);
+        assert!(
+            out.contains("client_sessions_per_user{protocol_type=\"HTTP2\",username=\"bob\"} 1")
+        );
+    }
+
+    #[test]
+    fn unregister_without_guard_is_safe() {
+        let m = metrics(true);
+        m.register_connection("conn1".into(), Some("127.0.0.1".parse().unwrap()));
+        assert!(m.clients.lock().unwrap().contains_key("conn1"));
+
+        m.unregister_connection("conn1");
+        assert!(!m.clients.lock().unwrap().contains_key("conn1"));
+    }
+
+    #[test]
+    fn clients_summary_merges_configured_and_runtime() {
+        let m = metrics(true);
+        m.register_connection("conn1".into(), Some("127.0.0.1".parse().unwrap()));
+        let _guard = m.clone().client_sessions_counter(
+            Protocol::Http2,
+            "conn1".into(),
+            Some("alice".into()),
+        );
+        m.add_inbound_bytes(Protocol::Http2, Some("alice"), 42);
+        m.add_outbound_bytes(Protocol::Http2, Some("alice"), 7);
+
+        let configured = vec!["alice".to_string(), "bob".to_string()];
+        let summaries = m.clients_summary(&configured);
+
+        let alice = summaries.iter().find(|s| s.username == "alice").unwrap();
+        assert_eq!(alice.sessions, 1);
+        assert_eq!(alice.inbound, 42);
+        assert_eq!(alice.outbound, 7);
+        assert_eq!(alice.ip.as_deref(), Some("127.0.0.1"));
+
+        let bob = summaries.iter().find(|s| s.username == "bob").unwrap();
+        assert_eq!(bob.sessions, 0);
+        assert_eq!(bob.inbound, 0);
+        assert_eq!(bob.outbound, 0);
+        assert_eq!(bob.ip, None);
+    }
+
+    #[test]
+    fn clients_summary_shows_zeroes_when_disabled() {
+        let m = metrics(false);
+        let configured = vec!["alice".to_string()];
+        let summaries = m.clients_summary(&configured);
+
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].username, "alice");
+        assert_eq!(summaries[0].sessions, 0);
+        assert_eq!(summaries[0].inbound, 0);
+        assert_eq!(summaries[0].outbound, 0);
     }
 }
 

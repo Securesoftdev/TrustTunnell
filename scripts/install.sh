@@ -103,10 +103,9 @@ set_os() {
     os="$( uname -s )"
     case "$os"
     in
-    # Darwin packages are currently not available
-    # ('Darwin')
-    #   os='macos'
-    #   ;;
+    ('Darwin')
+      os='macos'
+      ;;
     ('Linux')
       os='linux'
       ;;
@@ -119,7 +118,7 @@ set_os() {
   # Validate.
   case "$os"
   in
-  ('linux')
+  ('macos'|'linux')
     # All right, go on.
     ;;
   (*)
@@ -133,6 +132,12 @@ set_os() {
 
 # Function set_cpu sets the cpu if needed and validates the value.
 set_cpu() {
+  # For macOS there is a universal binary, so we don't need to set cpu
+  if [ "$os" = 'macos' ]
+  then
+    return 0
+  fi
+
   # Set if needed.
   if [ "$cpu" = '' ]
   then
@@ -200,7 +205,13 @@ set_is_root() {
 is_dir_owned_by_current_user() {
   dir="$1"
 
-  if [ "$os" = "linux" ]; then
+  if [ "$os" = "macos" ]; then
+      # macOS
+      if ! owner_name=$(stat -f '%Su' "$dir"); then
+          echo "Cannot stat '$dir'"
+          return 0
+      fi
+  elif [ "$os" = "linux" ]; then
       # Linux
       if ! owner_name=$(stat -c '%U' "$dir"); then
           echo "Cannot stat '$dir'"
@@ -436,7 +447,12 @@ configure() {
 
   parse_version
 
-  pkg_name="trusttunnel-${os}-${cpu}.${pkg_ext}"
+  if [ "$os" = 'macos' ]
+  then
+    pkg_name="trusttunnel-macos-universal.${pkg_ext}"
+  else
+    pkg_name="trusttunnel-${os}-${cpu}.${pkg_ext}"
+  fi
   apply_version
   url="https://github.com/TrustTunnel/TrustTunnel/releases/download/v${version}/${pkg_name}"
 
@@ -504,6 +520,8 @@ remove_existing() {
   log "'trusttunnel_endpoint' has been removed from '${output_dir}'"
   rm -f "${output_dir}/setup_wizard"
   log "'setup_wizard' has been removed from '${output_dir}'"
+  rm -f "${output_dir}/trusttunnel_endpoint_setup_wizard"
+  log "'trusttunnel_endpoint_setup_wizard' has been removed from '${output_dir}'"
   rm -f "${output_dir}/trusttunnel.service.template"
   log "'trusttunnel.service.template' has been removed from '${output_dir}'"
   rm -f "${output_dir}/LICENSE"
@@ -585,8 +603,14 @@ report_success() {
   echo "Run the Setup Wizard to continue the endpoint setup:"
   echo
   echo "    cd ${output_dir}"
-  echo "    sudo ./setup_wizard"
+  echo "    sudo ./trusttunnel_endpoint --setup-wizard"
   echo
+
+  if [ "$os" != 'linux' ]
+  then
+    return 0
+  fi
+
   echo "--- Configure systemd service ---"
   echo
   echo "The '${output_dir}/trusttunnel.service.template' template"
@@ -609,7 +633,7 @@ output_dir=''
 verbose='1'
 cpu=''
 os=''
-version='1.0.33'
+version='1.1.0'
 uninstall='0'
 remove_command="rm -f"
 is_root='0'
@@ -627,5 +651,9 @@ check_package
 handle_existing
 
 unpack
+
+if [ -f "${output_dir}/setup_wizard" ] || [ -f "${output_dir}/trusttunnel_endpoint_setup_wizard" ]; then
+  error_exit "The archive contains a standalone setup wizard. Use the installer from the matching release."
+fi
 
 report_success
