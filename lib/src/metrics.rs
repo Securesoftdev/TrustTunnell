@@ -7,7 +7,6 @@ use prometheus::Encoder;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io;
-use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
